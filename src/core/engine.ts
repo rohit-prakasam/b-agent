@@ -3,6 +3,8 @@ import { ModelError } from "../llm/adapters.js";
 import { PROMPT_VERSION } from "../llm/prompt.js";
 import type { PageReader, PerformResult } from "../page-reader/index.js";
 import { DEFAULT_LIMITS, type Limits } from "./config.js";
+import { fieldName, FORM_OPERATIONS, formFields, isNext, openChoices, type FieldInfo, type PageField } from "./fields.js";
+import { draftButton, learnedFields, learnedNext, locate, pathShape, Trace, type Catalog } from "./knowledge.js";
 import { bindEvidence, effectOf, prerequisites, verifyOutcome, type Binding, type SiteAdapter } from "./effects.js";
 import { digest } from "./fingerprint.js";
 import { Journal, JournalError, type GoalOutcome, type RunRecord } from "./journal.js";
@@ -34,6 +36,16 @@ export interface ActionSummary {
   readonly quarantined: boolean;
 }
 
+export interface DetailsRequest {
+  readonly site: string;
+  readonly task: Goal;
+  /** True when an earlier task showed the whole form, so everything is asked once. */
+  readonly whole: boolean;
+  readonly pages: number;
+  /** `value` is the saved value, for the local screen only. */
+  readonly fields: readonly (FieldInfo & { readonly page: string; readonly value: string })[];
+}
+
 /** Everything that needs a person. The host never answers on the user's behalf. */
 export interface UserPort {
   status(status: Status, detail: string): void;
@@ -41,6 +53,8 @@ export interface UserPort {
   /** The user presses the site's button. "cancel" means they chose not to. */
   press(a: ActionSummary, pressed: Promise<void>, signal: AbortSignal): Promise<"continue" | "cancel">;
   release(site: string, valueNames: readonly string[], signal: AbortSignal): Promise<boolean>;
+  /** Values for form fields. Giving them also allows this site to receive them. null stops the task. */
+  details(r: DetailsRequest, signal: AbortSignal): Promise<Readonly<Record<string, string>> | null>;
   /** Sign-in, one-time code, CAPTCHA or missing details. Resolves when the user continues. */
   takeOver(reason: "NEEDS_LOGIN" | "NEEDS_OTP" | "NEEDS_CAPTCHA" | "NEEDS_DETAILS", detail: string, signal: AbortSignal): Promise<boolean>;
   notices(texts: readonly string[]): void;
@@ -81,7 +95,7 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.3.0", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.4.0", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 
@@ -103,10 +117,18 @@ export class Engine {
   private readonly sleep: NonNullable<EngineDeps["sleep"]>;
   private readonly newId: () => string;
   private readonly released = new Set<string>();
+  /** Saved details plus those entered during the task. */
+  private readonly values: Record<string, string>;
+  private catalogs = new Map<string, Catalog>();
+  /** Goals whose whole form the user confirmed at the start. */
+  private readonly confirmed = new Set<string>();
+  private trace = new Trace();
+  private traced = "";
 
   constructor(private readonly d: EngineDeps) {
     this.limits = { ...DEFAULT_LIMITS, ...d.limits };
     this.now = d.now ?? Date.now;
+    this.values = { ...d.profileValues };
     this.sleep = d.sleep ?? realSleep;
     this.newId = d.newId ?? (() => globalThis.crypto.randomUUID());
   }
@@ -118,7 +140,9 @@ export class Engine {
     if (!run) throw new Error("run not found");
     await journal.voidUnused(runId);
     try {
+      if (run.steps === 0) await journal.log(runId, "start_run", { goals: run.goals.length, planner: run.versions["planner"] ?? "" });
       run = await this.recover(run, signal);
+      await this.askWholeForms(run, signal);
       run = await this.loop(run, signal);
       const all = run.goals.map((g) => run!.outcomes[g.goalId]?.status ?? "NOT_DONE");
       const status: Status = all.includes("UNKNOWN") ? "UNKNOWN" : all.includes("NOT_DONE") ? "NOT_DONE" : all.includes("AT_PAYMENT") ? "AT_PAYMENT" : "DONE";
@@ -141,7 +165,48 @@ export class Engine {
   private async outcome(run: RunRecord, goalId: string, o: GoalOutcome): Promise<RunRecord> {
     await this.d.journal.log(run.runId, "goal", { goalId, status: o.status, reason: o.reason });
     const cur = await this.d.journal.getRun(run.runId);
-    return this.d.journal.updateRun(run.runId, { outcomes: { ...cur?.outcomes, [goalId]: o } });
+    const next = await this.d.journal.updateRun(run.runId, { outcomes: { ...cur?.outcomes, [goalId]: o } });
+    const goal = run.goals.find((g) => g.goalId === goalId);
+    if (goal && this.traced === goalId && (o.status === "DONE" || o.status === "AT_PAYMENT") && o.reason !== "ALREADY_DONE") {
+      const found = this.trace.build(goal, run.origins[0] ?? "", o.status, o.reason, this.known(run));
+      if (found) {
+        const c = await this.d.journal.knowledge.learn(goal, found, this.newId);
+        await this.d.journal.log(run.runId, "learned", { pages: c.workflow.length, fields: learnedFields(c).length, version: c.version });
+      }
+    }
+    if (this.traced === goalId) this.traced = "";
+    return next;
+  }
+
+  private known(run: RunRecord): string[] { return [...Object.values(this.values), ...run.goals.flatMap((g) => Object.values(g.params))].filter(Boolean); }
+
+  /** From the second task on, the form is known, so every value is asked for before the first page. */
+  private async askWholeForms(run: RunRecord, signal: AbortSignal): Promise<void> {
+    const origin = run.origins[0] ?? "";
+    for (const goal of run.goals) {
+      if (run.outcomes[goal.goalId]) continue;
+      const cat = await this.d.journal.knowledge.recall(origin, goal);
+      if (!cat) continue;
+      this.catalogs.set(goal.goalId, cat);
+      const fields = learnedFields(cat).filter((f) => !Object.hasOwn(goal.params, f.name));
+      if (fields.length === 0 || !FORM_OPERATIONS.has(goal.operation)) continue;
+      await this.askDetails(run, goal, origin, fields, true, cat.form.length, signal);
+      this.confirmed.add(goal.goalId);
+    }
+  }
+
+  private async askDetails(run: RunRecord, goal: Goal, origin: string, fields: readonly (FieldInfo & { page: string })[], whole: boolean, pages: number, signal: AbortSignal): Promise<void> {
+    const { journal, user } = this.d;
+    await journal.updateRun(run.runId, { status: "NEEDS_DETAILS" });
+    user.status("NEEDS_DETAILS", "");
+    const plain = fields.map((f) => ({ name: f.name, label: f.label, kind: f.kind, format: f.format, required: f.required, options: f.options, page: f.page, value: this.values[f.name] ?? "" }));
+    const got = await user.details({ site: origin, task: goal, whole, pages, fields: plain }, signal);
+    if (!got) throw new Stopped("USER_STOPPED");
+    for (const f of plain) {
+      const v = (got[f.name] ?? "").trim();
+      if (v) { this.values[f.name] = v; this.released.add(`${origin} profile.${f.name}`); }
+    }
+    await journal.log(run.runId, "details", { whole, names: plain.map((f) => f.name).join(","), value: null });
   }
 
   /** After a restart, look first. An action that may have been sent is never sent again. */
@@ -164,7 +229,6 @@ export class Engine {
   private async loop(run: RunRecord, signal: AbortSignal): Promise<RunRecord> {
     const { journal, user, planner, driver } = this.d;
     const goals = new Map(run.goals.map((g) => [g.goalId, g]));
-    const known = [...Object.values(this.d.profileValues), ...run.goals.flatMap((g) => Object.values(g.params))];
     const started = this.now();
     const spent = run.activeMs;
     let waited = 0;
@@ -174,8 +238,16 @@ export class Engine {
     let feedbackView = "";
     let refreshes = 0;
     let badOutput = 0;
+    let turns = 0;
+    let lastPath = "";
+    let entered = false;
+    const asked = new Set<string>();
+    const refusedValue = new Set<string>();
+    const choicesShown = new Set<string>();
+    const passed = new Set<string>();
 
     for (;;) {
+      if (++turns > this.limits.steps * 8) throw new Stopped("STEP_LIMIT");
       if (signal.aborted) throw new Stopped("STOPPED");
       const cur = await journal.getRun(run.runId);
       if (!cur) throw new Stopped("RUN_DELETED");
@@ -193,7 +265,7 @@ export class Engine {
       if (run.steps >= this.limits.steps) throw new Stopped("STEP_LIMIT");
       if (activeMs > this.limits.activeMs) throw new Stopped("TIME_LIMIT");
       if (run.tokens >= this.limits.modelTokens) throw new Stopped("TOKEN_LIMIT");
-      run = await journal.updateRun(run.runId, { steps: run.steps + 1, activeMs, status: "RUNNING" });
+      run = await journal.updateRun(run.runId, { activeMs, status: "RUNNING" });
       user.status("RUNNING", "");
 
       const snap = await this.observe(run);
@@ -205,27 +277,82 @@ export class Engine {
         await journal.log(run.runId, "user_took_over", { reason: need });
         continue;
       }
+      const path = pathShape(snap.url);
+      if (path !== lastPath) { lastPath = path; await journal.log(run.runId, "navigate", { url: path }); }
       const atPay = open.find((g) => g.operation === "REACH_PAYMENT");
       if (atPay && snap.signals.payment) {
         run = await this.outcome(run, atPay.goalId, { status: "AT_PAYMENT", reason: "PAYMENT_PAGE", evidence: [snap.url] });
         continue;
       }
 
-      const view: SafeView = await buildSafeView(snap, { mode: run.privacyMode, known, goals: open, shield: this.d.shield ?? null, attachments: this.d.attachments?.() ?? [] });
-      if (view.withheld.length > 0) user.notices(view.withheld);
+      const known = this.known(run);
+      const first = open.find((g) => g.dependsOn.every((d) => run.outcomes[d])) ?? open[0] as Goal;
+      const fields = formFields(first, snap);
+      const cat = this.catalogs.get(first.goalId) ?? null;
+      const page = cat ? locate(cat, snap, fields) : null;
+      const view: SafeView = await buildSafeView(snap, { mode: run.privacyMode, known, hideText: entered, hints: cat?.action.filter((a) => a.page === page).map((a) => a.label) ?? [], goals: open, shield: this.d.shield ?? null, attachments: this.d.attachments?.() ?? [] });
+      if (view.withheld.length > 0) {
+        user.notices(view.withheld);
+        await journal.log(run.runId, "ignore", { count: view.withheld.length, flags: view.injectionFlags.join(",") });
+      }
+      if (this.traced !== first.goalId) { this.trace = new Trace(); this.traced = first.goalId; }
+      // Nothing is learned from a page that tries to instruct the agent.
+      if (!view.quarantined) this.trace.see(snap, fields, known);
       if (feedbackView !== snap.viewId) { feedback = []; feedbackView = snap.viewId; }
       const valueRefs = [
-        ...Object.keys(this.d.profileValues).filter((k) => this.d.profileValues[k]).map((k) => `profile.${k}`),
+        ...Object.keys(this.values).filter((k) => this.values[k]).map((k) => `profile.${k}`),
         ...new Set(open.flatMap((g) => Object.keys(g.params).map((k) => `goal.${k}`))),
       ];
+      const here = new URL(snap.url).origin;
+      const pageKey = `${path} ${snap.headings.join("|")} ${fields.map((f) => f.name).join()}`;
+      let local: { proposal: Proposal; field: PageField } | null = null;
+      if (!view.quarantined) {
+        const has = (f: PageField): boolean => Boolean(first.params[f.name] ?? this.values[f.name]);
+        const missing = fields.filter((f) => !f.control.filled && !has(f) && !asked.has(f.name) && (f.required || first.operation !== "REACH_PAYMENT"));
+        if (missing.length > 0) {
+          missing.forEach((f) => asked.add(f.name));
+          await waiting(this.askDetails(run, first, here, missing.map((f) => ({ ...f, page: snap.headings[0] ?? "" })), false, 1, signal));
+          continue;
+        }
+        const todo = fields.find((f) => !f.control.filled && has(f) && f.control.reachable && !feedback.some((x) => x.startsWith(`${f.control.ref} `)));
+        if (todo) {
+          local = { field: todo, proposal: { goalId: first.goalId, step: todo.kind === "select" ? "choose" : "fill", operation: first.operation, resource: first.resource, controlRef: todo.control.ref, valueRef: `${first.params[todo.name] ? "goal" : "profile"}.${todo.name}`, evidenceRefs: [], viewId: snap.viewId } };
+        } else if (FORM_OPERATIONS.has(first.operation) && fields.length > 0 || openChoices(snap).length > 0 && FORM_OPERATIONS.has(first.operation)) {
+          const again = passed.has(pageKey);
+          if ((openChoices(snap).length > 0 || again) && !choicesShown.has(pageKey)) {
+            // Required boxes, or a page that did not accept the answers. The user corrects it on the page.
+            choicesShown.add(pageKey);
+            await journal.updateRun(run.runId, { status: "NEEDS_DETAILS" });
+            user.status("NEEDS_DETAILS", "");
+            if (!await waiting(user.takeOver("NEEDS_DETAILS", "", signal))) throw new Stopped("USER_STOPPED");
+            await journal.log(run.runId, "user_took_over", { reason: "NEEDS_DETAILS" });
+            continue;
+          }
+          const next = cat && page && this.confirmed.has(first.goalId) && !again ? learnedNext(cat, page, snap) : null;
+          if (next && run.origins.includes(new URL(next.form?.action ?? "").origin)) {
+            passed.add(pageKey);
+            this.trace.did(next, "next", "agent", known);
+            await journal.log(run.runId, "click", { target: "next", reason: "SAME_AS_LEARNED" });
+            const r = await driver.perform(snap.viewId, next.ref, "click", null);
+            if (r === "done") { entered = true; await this.changed(run, snap.viewId, signal); } else passed.delete(pageKey);
+            if (r === "stale" && ++refreshes > this.limits.refreshesPerStep) throw new Stopped("PAGE_KEEPS_CHANGING");
+            if (r === "blocked" || r === "no_effect") this.confirmed.delete(first.goalId);
+            continue;
+          }
+        }
+      }
+      if (!local) run = await journal.updateRun(run.runId, { steps: run.steps + 1 });
       const refs = new Set(snap.controls.map((c) => c.ref));
       const input = plannerInput(view, { goals: run.goals, doneGoals: Object.keys(run.outcomes), valueRefs, viewId: snap.viewId, controlRefs: refs, feedback });
 
       let proposal: Proposal;
       try {
-        const reply = await planner.propose(input, signal);
-        run = await journal.updateRun(run.runId, { tokens: run.tokens + reply.tokens });
-        proposal = parseProposal(reply.output, refs);
+        if (local) proposal = local.proposal;
+        else {
+          const reply = await planner.propose(input, signal);
+          run = await journal.updateRun(run.runId, { tokens: run.tokens + reply.tokens });
+          proposal = parseProposal(reply.output, refs);
+        }
         badOutput = 0;
       } catch (e) {
         if (!(e instanceof InvalidProposal || (e instanceof ModelError && e.code === "BAD_OUTPUT"))) throw e;
@@ -242,16 +369,21 @@ export class Engine {
         continue;
       }
       const control = snap.controls.find((c) => c.ref === proposal.controlRef) as ControlInfo;
+      // A planner may call "Next" the final action. It is not, so the result must not be judged by it.
+      if (proposal.step === "act" && FORM_OPERATIONS.has(goal.operation) && isNext(control)) proposal = { ...proposal, step: "open" };
       const isField = control.kind === "text" || control.kind === "select";
       const value = this.resolve(goal, proposal.valueRef);
-      const effect = effectOf(control, goal);
+      const effect = !view.quarantined && draftButton(this.d.adapters ?? [], control, snap) ? "reversible" as const : effectOf(control, goal);
       const bind = proposal.step === "act" ? bindEvidence(goal, control, snap, run.origins, this.d.adapters) : null;
       const origin = new URL(snap.url).origin;
       const linkOk = control.kind !== "link" || !control.href || !/^https?:/i.test(control.href) || checkUrl(control.href, { approved: run.origins, exempt: this.d.exemptOrigins ?? [] }).ok;
+      // Values must not go into a form that sends them to another site.
+      let formOk = true;
+      if (proposal.step !== "act" && control.form) { try { formOk = run.origins.includes(new URL(control.form.action).origin); } catch { formOk = false; } }
       const key = effectKey(origin, goal);
       const releaseKey = `${origin} ${proposal.valueRef}`;
       const decision = decide(goals, proposal, {
-        currentView: snap.viewId, originOk: linkOk, accountOk: true, servicesOk: true,
+        currentView: snap.viewId, originOk: linkOk && formOk, accountOk: true, servicesOk: true,
         evidence: bind?.evidence ?? "L3",
         // A step that does not fit its control is treated as an effect mismatch, not guessed around.
         controlEffect: !control.enabled || !control.reachable || bind?.mismatch === true ? "forbidden" : effect,
@@ -263,7 +395,7 @@ export class Engine {
         valuesTrusted: isField ? value !== null && valueFits(proposal.valueRef?.split(".")[1] ?? "", control) : value === null,
         pageQuarantined: view.quarantined, requestInspectable: driver.requestInspectable,
       });
-      await journal.log(run.runId, "decision", { step: proposal.step, operation: proposal.operation, verdict: decision.verdict, reason: decision.reason, evidence: bind?.evidence ?? null, risk: view.riskScore });
+      await journal.log(run.runId, "decision", { move: proposal.step, operation: proposal.operation, verdict: decision.verdict, reason: decision.reason, evidence: bind?.evidence ?? null, risk: view.riskScore });
 
       const refuse = (why: string): void => {
         feedback.push(`${control.ref} ${why}`);
@@ -291,7 +423,20 @@ export class Engine {
           refreshes = 0;
           const r = await driver.perform(snap.viewId, control.ref, isField ? "fill" : "click", value);
           if (r === "stale") { if (++refreshes > this.limits.refreshesPerStep) throw new Stopped("PAGE_KEEPS_CHANGING"); break; }
-          if (r !== "done") { refuse(`control is ${r}`); break; }
+          if (r !== "done") {
+            if (local && r === "no_effect" && !refusedValue.has(local.field.name) && !first.params[local.field.name]) {
+              // The field did not accept the saved value, such as a removed choice. Ask once more.
+              refusedValue.add(local.field.name); asked.delete(local.field.name); delete this.values[local.field.name];
+            } else refuse(`control is ${r}`);
+            break;
+          }
+          if (isField) entered = true;
+          await journal.log(run.runId, isField ? "fill" : "click", isField ? { target: fieldName(control), value: null } : { target: control.kind });
+          if (!isField) {
+            if (isNext(control) && passed.has(pageKey) && choicesShown.has(pageKey)) throw new Stopped("NO_PROGRESS");
+            if (isNext(control)) passed.add(pageKey);
+            this.trace.did(control, proposal.step === "act" ? "final" : isNext(control) ? "next" : "open", "agent", known);
+          }
           await this.sleep(isField ? 50 : 500, signal);
           if (proposal.step === "act") run = await this.verifyLight(run, goal, snap, signal);
           break;
@@ -300,6 +445,7 @@ export class Engine {
         case "HAND_OFF": {
           const b = bind ?? { evidence: "L3" as const, record: null, why: "The effect of this button is not known", mismatch: false };
           run = await waiting(this.consequential(run, goal, control, snap, b, view.quarantined, decision.verdict === "HAND_OFF", proposal.step === "act", signal));
+          if (isNext(control)) passed.add(pageKey);
           break;
         }
       }
@@ -309,8 +455,17 @@ export class Engine {
   private resolve(goal: Goal, ref: string | null): string | null {
     if (!ref) return null;
     const [scope, name] = ref.split(".") as [string, string];
-    const from = scope === "goal" ? goal.params : this.d.profileValues;
+    const from = scope === "goal" ? goal.params : this.values;
     return Object.hasOwn(from, name) ? from[name] || null : null;
+  }
+
+  /** Waits briefly for the page to move on after a press. */
+  private async changed(run: RunRecord, viewId: string, signal: AbortSignal): Promise<void> {
+    for (let i = 0; i < 12; i++) {
+      await this.sleep(300, signal);
+      const s = await this.observe(run).catch((e: unknown) => { if (e instanceof Stopped) throw e; return null; });
+      if (s && s.viewId !== viewId) return;
+    }
   }
 
   /** "Finish" is a claim. It counts only when trusted code finds the evidence. */
@@ -363,8 +518,12 @@ export class Engine {
       const r = await user.press(summary, this.pressed(signal), signal);
       await driver.disarm().catch(() => undefined);
       if (r === "cancel") return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: "USER_REFUSED", evidence: [] });
+      if (!quarantined) this.trace.did(c, isNext(c) ? "next" : "open", "user", this.known(run));
+      await journal.log(run.runId, "click", { target: c.kind, by: "user" });
+      await this.changed(run, snap.viewId, signal);
       return run;
     }
+    if (!quarantined) this.trace.did(c, "final", userPress ? "user" : "agent", this.known(run));
 
     try {
       await journal.prepare({ operationId, runId: run.runId, goalId: goal.goalId, operation: goal.operation, resource: goal.resource, effectKey: effectKey(origin, goal), fingerprint, evidence: bind.evidence });
@@ -395,7 +554,9 @@ export class Engine {
     await journal.transition(operationId, "AWAITING_APPROVAL");
     await journal.updateRun(run.runId, { status: "NEEDS_APPROVAL" });
     user.status("NEEDS_APPROVAL", "");
-    if (!await user.approve(summary, signal)) {
+    const approved = await user.approve(summary, signal);
+    await journal.log(run.runId, "confirm", { operation: goal.operation, approved });
+    if (!approved) {
       await journal.transition(operationId, "REFUSED");
       return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: "USER_REFUSED", evidence: [] });
     }
@@ -408,6 +569,7 @@ export class Engine {
       await journal.log(run.runId, "approval_void", { operationId });
       return run;
     }
+    await journal.log(run.runId, "submit", { operation: goal.operation, operationId });
     // From here the action may have been sent, whatever `perform` reports.
     const r = await driver.perform(fresh.viewId, same.ref, "click", null).catch(() => "done" as const);
     if (r === "stale" || r === "blocked") {
@@ -445,6 +607,7 @@ export class Engine {
     const op = (await journal.operations(run.runId)).find((o) => o.operationId === operationId);
     const to = state === "APPLIED" ? "VERIFIED" as const : state === "NOT_APPLIED" ? "NOT_APPLIED" as const : "UNKNOWN" as const;
     if (op && op.state !== to) await journal.transition(operationId, to);
+    await journal.log(run.runId, "verify", { operation: goal.operation, result: to });
     return this.outcome(run, goal.goalId, to === "VERIFIED"
       ? { status: goal.operation === "REACH_PAYMENT" ? "AT_PAYMENT" : "DONE", reason: "VERIFIED", evidence }
       : { status: to === "UNKNOWN" ? "UNKNOWN" : "NOT_DONE", reason: to, evidence });

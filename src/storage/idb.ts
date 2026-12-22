@@ -8,7 +8,7 @@ export class IndexedDbBackend implements Backend {
 
   static open(name = "b-agent", factory: IDBFactory = indexedDB): Promise<IndexedDbBackend> {
     return new Promise((ok, no) => {
-      const r = factory.open(name, 1);
+      const r = factory.open(name, 2);
       r.onupgradeneeded = () => { for (const s of STORE_NAMES) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s); };
       r.onsuccess = () => {
         r.result.onversionchange = () => r.result.close();

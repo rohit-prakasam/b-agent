@@ -1,3 +1,4 @@
+import { FORM_OPERATIONS, isNext } from "./fields.js";
 import { mentions } from "./text.js";
 import type { ControlEffect, ControlInfo, Evidence, Goal, Operation, RecordInfo, Snapshot } from "./types.js";
 
@@ -42,6 +43,8 @@ export function effectOf(c: ControlInfo, goal: Goal): ControlEffect {
     // A plain link can still change something. If it sounds like it does, the user follows it.
     return /[?&/](action|do|register|drop|confirm|submit|pay)\b/i.test(c.href) && own ? "consequential" : "unknown";
   }
+  // Moving to the next page of a form sends data, but it is not the final step. The user decides, or an adapter does.
+  if (FORM_OPERATIONS.has(goal.operation) && isNext(c) && c.form?.method !== "get") return "unknown";
   if (c.form) {
     if (c.form.method === "post") return goal.operation === "SELECT_ITEM" && own ? "reversible" : "consequential";
     if (c.form.method === "get" && !c.form.scripted) return COMMITS.test(c.label) && !SAFE.test(c.label) ? "consequential" : "reversible";
@@ -63,6 +66,8 @@ export interface SiteAdapter {
   readonly origin: string;
   /** Must check the exact page structure and return false on any difference. */
   covers(goal: Goal, control: ControlInfo, snap: Snapshot): boolean;
+  /** True if this "Next" button is reviewed and only saves a draft. */
+  savesDraft?(control: ControlInfo, snap: Snapshot): boolean;
 }
 
 /** Form fields whose name means "this is the item". */
@@ -90,6 +95,10 @@ export function bindEvidence(goal: Goal, c: ControlInfo, snap: Snapshot, origins
       return wrong("The entry is headed by a different item");
     }
     if (!c.form.fieldNames.some((f) => ITEM_FIELD.test(f)) && !mentions(action.pathname, goal.resource)) return l3("The form does not say which item it changes");
+  }
+  if ((goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE") && record !== null && !mentions(record.text, goal.resource) &&
+    snap.controls.some((x) => x.ref !== c.ref && x.recordRef !== null && x.recordRef !== c.recordRef && x.label === c.label)) {
+    return wrong("This button belongs to one entry in a list, not to the form");
   }
   const adapter = adapters.find((a) => a.origin === action.origin && a.covers(goal, c, snap));
   return adapter ? { evidence: "L1", record, why: adapter.id, mismatch: false } : { evidence: "L2", record, why: "Item, form address and fields agree", mismatch: false };

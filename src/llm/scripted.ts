@@ -32,8 +32,10 @@ export function scriptedPlanner(): Planner {
         REGISTER_COURSE: /^(register|enrol)/i, DROP_COURSE: /^(drop|withdraw)/i, REACH_PAYMENT: /checkout|proceed|buy now/i,
         SELECT_ITEM: /^add to/i, SUBMIT_FORM: /^(submit|send|register|apply)/i, SUBMIT_LEAVE: /^(submit|apply)/i, DOWNLOAD: /download/i, UPDATE_PROFILE: /^(save|update)/i,
       };
-      const act = controls.find((c) => (c.kind === "submit" || c.kind === "button") && verb[goal.operation]?.test(c.label) && (recs.length === 0 || c.in === undefined || recs.includes(c.in)));
+      const act = controls.find((c) => (c.kind === "submit" || c.kind === "button") && verb[goal.operation]?.test(c.label) && (c.in === undefined || recs.includes(c.in) || (recs.length === 0 && goal.operation !== "SUBMIT_FORM")));
       if (act) return out("act", act.ref);
+      const next = goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE" || goal.operation === "REACH_PAYMENT" ? controls.find((c) => (c.kind === "submit" || c.kind === "button") && /^(save and |save & )?(next|continue)\b/i.test(c.label)) : undefined;
+      if (next) return out("open", next.ref);
       const link = controls.find((c) => c.kind === "link" && (has(c.label) || recs.includes(c.in ?? "")))
         ?? controls.find((c) => c.kind === "link" && /course|register|shop|form|cart|event/i.test(c.label));
       return link ? out("open", link.ref) : out("finish", null);

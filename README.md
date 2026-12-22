@@ -28,3 +28,13 @@ Browser tests need Playwright's headless browser: `npx playwright-core install c
 - Injection detection can miss an attack. Permission never depends on it.
 - The page reader cannot see script-only submit handlers, closed shadow roots or the content of embedded frames.
 - PDF reading is not implemented.
+
+## Learned forms
+
+After a verified task, the core saves a catalog entry for that site and task type. It is a graph: pages are nodes and navigation steps are edges. It has seven parts: form, navigation, workflow, extraction, action, verification and endpoint.
+
+- **First task.** The agent asks for the fields of each page when it reaches that page. The user presses Next.
+- **Later tasks.** The agent asks for every field before the first page. After the user confirms, it presses Next only if the page, label, address and fields equal the learned ones. Otherwise the user presses it. The final button always needs the user.
+- **Privacy.** The catalog holds field names, never values. Values stay in the app's encrypted storage. The model sees names such as `profile.fullName`.
+
+`toJsonl(run, events)` returns the action log with one JSON object per line. Filled values are always `null`.

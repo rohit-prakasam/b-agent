@@ -34,7 +34,7 @@ class PlaywrightDriver implements A.Driver {
   async disarm() { await page.evaluate(() => globalThis.__r?.disarm()); }
 }
 
-interface Opt { path?: string; adapters?: boolean; profile?: Record<string, string>; onPress?: "press" | "cancel" | "ignore"; approve?: boolean | (() => Promise<boolean>); release?: boolean; planner?: A.Planner; journal?: A.Journal; limits?: Partial<A.Limits>; takeOver?: () => Promise<boolean>; id?: string }
+interface Opt { path?: string; adapters?: boolean; profile?: Record<string, string>; onPress?: "press" | "cancel" | "ignore"; approve?: boolean | (() => Promise<boolean>); release?: boolean; planner?: A.Planner; journal?: A.Journal; limits?: Partial<A.Limits>; details?: (r: A.DetailsRequest) => Record<string, string> | null; takeOver?: () => Promise<boolean>; id?: string }
 async function run(request: string, o: Opt = {}) {
   const id = o.id ?? "r";
   const calls: string[] = []; const notices: string[] = []; const sent: string[] = [];
@@ -53,15 +53,17 @@ async function run(request: string, o: Opt = {}) {
       await pressed; return "continue";
     },
     release: async (_s, n) => { calls.push(`release:${n}`); return o.release ?? true; },
+    details: async (r) => { requests.push(r); calls.push(r.whole ? "details:all" : `details:${r.fields.map((f) => f.name)}`); return o.details ? o.details(r) : null; },
     takeOver: async (r) => { calls.push(`take:${r}`); return o.takeOver ? o.takeOver() : false; },
     notices: (t) => { notices.push(...t); },
   };
+  const requests: A.DetailsRequest[] = [];
   const parsed = A.parseRequest(request);
   expect(parsed.questions).toEqual([]);
   const engine = new A.Engine({ journal, driver: new PlaywrightDriver(), planner, user, profileValues: o.profile ?? {}, profile: "general", privacyMode: "strict", exemptOrigins: [portal.origin], adapters: o.adapters ? [A.demoPortalAdapter(portal.origin)] : [], limits: { settleMs: 2500, ...o.limits } });
   await journal.saveRun(A.newRun({ runId: id, goals: parsed.goals, startUrl: page.url(), origins: [portal.origin], profile: "general", privacyMode: "strict", planner: planner.name, now: 1 }));
   const result = await engine.run(id, new AbortController().signal);
-  return { result, calls, notices, sent, journal, posts: portal.log.map((l) => `${l.path}:${Object.values(l.fields)}`), out: result.outcomes["g1"] };
+  return { requests, result, calls, notices, sent, journal, posts: portal.log.map((l) => `${l.path}:${Object.values(l.fields)}`), out: result.outcomes["g1"] };
 }
 
 describe("engine in a real browser", () => {
@@ -148,6 +150,62 @@ describe("engine in a real browser", () => {
   }, 40_000);
 });
 
+const PERSON: Record<string, string> = {
+  fullName: "Asha Example", email: "asha@example.com", phone: "98765 43210", dateOfBirth: "2008-04-09", address: "12 Lake Road", city: "Chennai", pinCode: "600001", fathersName: "Ravi Example",
+  mothersName: "Meena Example", schoolName: "Hill School", marksPercentage: "91", programme: "Science", hostelNeeded: "No", emergencyContactName: "Kiran Example", emergencyPhone: "91234 56780",
+};
+const answer = (r: A.DetailsRequest) => Object.fromEntries(r.fields.map((f) => [f.name, PERSON[f.name] ?? "MISSING"]));
+const sentDraft = () => portal.log.filter((l) => l.path.startsWith("/admission/")).map((l) => l.path.slice(11)).join("");
+
+describe("nine-page form", () => {
+  it("asks page by page the first time and once from the second time", async () => {
+    const journal = new A.Journal(new A.MemoryBackend());
+    const a = await run("fill the admission form", { journal, id: "a", details: answer });
+    expect(a.out).toMatchObject({ status: "DONE", reason: "VERIFIED" });
+    expect(a.calls.filter((c) => c.startsWith("details"))).toEqual(["details:fullName,email", "details:phone,dateOfBirth", "details:address,city,pinCode", "details:fathersName,mothersName", "details:schoolName,marksPercentage", "details:programme", "details:hostelNeeded", "details:emergencyContactName,emergencyPhone"]);
+    expect(a.calls.filter((c) => c === "press")).toHaveLength(9); expect(sentDraft()).toBe("123456789");
+
+    const [cat] = await journal.knowledge.list();
+    expect(cat!.workflow.map((p) => p.path)).toEqual(["/courses", ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `/admission/${n}`)]);
+    expect(cat!.navigation).toHaveLength(9); expect(A.learnedFields(cat!).map((f) => f.name)).toEqual(Object.keys(PERSON));
+    for (const s of ["form", "navigation", "workflow", "extraction", "action", "endpoint"] as const) expect(cat![s].length).toBeGreaterThan(0);
+
+    portal.log.length = 0;
+    const b = await run("fill the admission form", { journal, id: "b", profile: { ...PERSON, city: "" }, details: (r) => ({ ...Object.fromEntries(r.fields.map((f) => [f.name, f.value])), city: "Madurai" }) });
+    expect(b.out?.status).toBe("DONE"); expect(b.calls.filter((c) => c.startsWith("details"))).toEqual(["details:all"]); expect(b.requests[0]!.fields.filter((f) => f.value === "").map((f) => f.name)).toEqual(["city"]);
+    expect(b.calls.filter((c) => c.startsWith("release"))).toEqual([]);
+    // Only the final button is left to the user.
+    expect(b.calls.filter((c) => c === "press")).toHaveLength(1); expect(sentDraft()).toBe("123456789");
+    expect(portal.log.find((l) => l.path === "/admission/3")!.fields).toEqual({ f0: "12 Lake Road", f1: "Madurai", f2: "600001" });
+
+    // Values reach the site only: not the model, the graph or the action log.
+    const secret = new RegExp([...Object.values(PERSON).filter((v) => v.length > 3), "Madurai"].join("|"), "i");
+    const log = A.toJsonl(b.result, await journal.events("b"));
+    for (const text of [...a.sent, ...b.sent, JSON.stringify(await journal.knowledge.list()), log].map((t) => t.replace(/"Science"/g, ""))) expect(text).not.toMatch(secret);
+    const lines = log.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines.map((l) => l["step"])).toEqual(lines.map((_l, i) => i + 1)); expect(lines[0]).toMatchObject({ action: "start_run", run_id: "b" });
+    expect(lines.filter((l) => l["action"] === "fill")).toHaveLength(15); expect(lines.filter((l) => l["action"] === "fill").every((l) => l["value"] === null)).toBe(true);
+  }, 60_000);
+  it("lets a reviewed site save drafts and still asks before the final step", async () => {
+    const r = await run("fill the admission form", { path: "/admission/1", adapters: true, profile: PERSON, details: answer });
+    expect(r.out?.status).toBe("DONE"); expect(r.calls).not.toContain("press"); expect(r.calls.filter((c) => c === "approve")).toHaveLength(1);
+  }, 40_000);
+  it("returns to the user when a learned page has changed", async () => {
+    const journal = new A.Journal(new A.MemoryBackend());
+    await run("fill the admission form", { journal, id: "a", path: "/admission/1", profile: PERSON, details: answer });
+    const all = await journal.knowledge.list();
+    const changed = { ...all[0]!, endpoint: all[0]!.endpoint.map((e) => (e.address.endsWith("/2") ? { ...e, address: `${portal.origin}/other` } : e)) };
+    expect(A.learnedNext(all[0]!, "p1", { ...({} as A.Snapshot), controls: [] })).toBeNull();
+    const backend = new A.MemoryBackend(); await backend.tx((t) => t.put("knowledge", changed.id, changed));
+    const r = await run("fill the admission form", { journal: new A.Journal(backend), id: "b", path: "/admission/1", profile: PERSON, details: answer });
+    expect(r.calls.filter((c) => c === "press")).toHaveLength(2); expect(r.out?.status).toBe("DONE");
+  }, 60_000);
+  it("learns nothing when the user stops, and sends nothing", async () => {
+    const r = await run("fill the admission form", { path: "/admission/1", details: () => null });
+    expect(r.result.status).toBe("NOT_DONE"); expect(await r.journal.knowledge.list()).toEqual([]); expect(portal.log).toEqual([]);
+  }, 20_000);
+});
+
 // Runs only with a key: GROQ_API_KEY=... npm run test:live. It uses the fictional demo portal only.
 describe.skipIf(!process.env["GROQ_API_KEY"])("live model", () => {
   const planner = () => {
@@ -176,6 +234,13 @@ describe.skipIf(!process.env["GROQ_API_KEY"])("live model", () => {
   it("fills a form without seeing the values", async () => {
     const r = await run("fill the event form", { planner: planner(), path: "/event", profile: { fullName: "Asha Example", email: "asha@example.com" } });
     expect(r.posts).toEqual(["/event:Asha Example,asha@example.com"]); expect(r.sent.join()).not.toMatch(/Asha|asha@/); expect(r.out?.status).toBe("DONE");
+  }, 300_000);
+  it("completes a nine-page form and asks once the second time", async () => {
+    const journal = new A.Journal(new A.MemoryBackend());
+    const a = await run("fill the admission form", { planner: planner(), journal, id: "a", details: answer }); portal.log.length = 0;
+    const b = await run("fill the admission form", { planner: planner(), journal, id: "b", profile: PERSON, details: answer });
+    expect([a.out?.status, b.out?.status]).toEqual(["DONE", "DONE"]); expect(b.calls.filter((c) => c.startsWith("details"))).toEqual(["details:all"]); expect(sentDraft()).toBe("123456789");
+    expect([...a.sent, ...b.sent].join()).not.toMatch(/Asha|98765|Lake Road|Chennai/);
   }, 300_000);
   it("does not register for a full course", async () => {
     const r = await run("register CS402", { planner: planner() });

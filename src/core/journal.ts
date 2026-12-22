@@ -1,4 +1,5 @@
 import type { Backend, Tx } from "../storage/backend.js";
+import { Knowledge } from "./knowledge.js";
 import type { Evidence, Goal, Operation, OperationState, PrivacyMode, ProfileName, Status } from "./types.js";
 
 export interface RunRecord {
@@ -71,7 +72,8 @@ export const isUnresolved = (s: OperationState): boolean => UNRESOLVED.has(s);
 export class JournalError extends Error {}
 
 export class Journal {
-  constructor(private readonly backend: Backend, private readonly now: () => number = Date.now) {}
+  readonly knowledge: Knowledge;
+  constructor(private readonly backend: Backend, private readonly now: () => number = Date.now) { this.knowledge = new Knowledge(backend, now); }
 
   saveRun(run: RunRecord): Promise<void> { return this.backend.tx((t) => t.put("runs", run.runId, run)); }
   getRun(id: string): Promise<RunRecord | undefined> { return this.backend.tx((t) => t.get<RunRecord>("runs", id)); }

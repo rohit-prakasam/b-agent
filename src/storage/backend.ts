@@ -1,5 +1,5 @@
-export type StoreName = "runs" | "operations" | "grants" | "events";
-export const STORE_NAMES: readonly StoreName[] = ["runs", "operations", "grants", "events"];
+export type StoreName = "runs" | "operations" | "grants" | "events" | "knowledge";
+export const STORE_NAMES: readonly StoreName[] = ["runs", "operations", "grants", "events", "knowledge"];
 
 export interface Tx {
   get<T>(store: StoreName, key: string): Promise<T | undefined>;

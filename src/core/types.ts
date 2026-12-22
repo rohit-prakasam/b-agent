@@ -116,6 +116,8 @@ export interface ControlInfo {
   readonly required: boolean;
   readonly name: string;
   readonly autocomplete: string;
+  /** Input type for text fields, such as "date". */
+  readonly format?: string;
   readonly options: readonly string[];
   readonly href: string | null;
   readonly recordRef: string | null;

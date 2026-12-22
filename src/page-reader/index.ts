@@ -214,7 +214,7 @@ export function createPageReader(doc: Document = document): PageReader {
         if (auto.startsWith("cc-") || /\b(card ?number|cvv|cvc|upi id|vpa)\b/i.test(hint.replace(/[_-]/g, " "))) payment = true;
         const on = kind === "checkbox" || kind === "radio";
         controls.push({
-          ref, kind, label, name, autocomplete: auto,
+          ref, kind, label, name, autocomplete: auto, format: el instanceof win.HTMLInputElement && kind === "text" ? el.type : "",
           enabled: !(input.disabled || el.getAttribute("aria-disabled") === "true" || input.readOnly === true || el.closest("[inert]") !== null),
           reachable: reachable(el), filled: on ? input.checked : (kind === "text" || kind === "select" || kind === "secret") && (input.value ?? el.textContent ?? "") !== "",
           required: input.required === true || el.getAttribute("aria-required") === "true",

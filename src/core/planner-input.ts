@@ -34,6 +34,10 @@ export interface SafeViewOptions {
   readonly goals?: readonly Goal[];
   readonly attachments?: readonly AttachmentText[];
   readonly shield?: PromptShield | null;
+  /** The page may repeat what the user entered, so record text and page text stay on the device. */
+  readonly hideText?: boolean;
+  /** Labels that worked here before. They came from a page, so they stay inside the untrusted block. */
+  readonly hints?: readonly string[];
 }
 
 const LIMIT = { label: 80, record: 240, text: 300, controls: 120, records: 60, texts: 40, total: 24_000 } as const;
@@ -69,18 +73,21 @@ export async function buildSafeView(snap: Snapshot, opt: SafeViewOptions): Promi
   const headings = snap.headings.slice(0, 10).map((h) => clean(h, LIMIT.label));
   const title = clean(snap.title, LIMIT.label);
 
+  const hints = (opt.hints ?? []).map((h) => clean(h, LIMIT.label)).filter(Boolean);
+
   let quarantined = riskScore(flags) >= QUARANTINE_AT;
   const render = (withText: boolean): string => {
     const lines = [
       `title: ${title}`, ...headings.map((h) => `heading: ${h}`),
       ...controls.map((c) => `control: ${JSON.stringify(c)}`),
-      ...records.map((r) => `record: ${JSON.stringify(quarantined ? { ref: r.ref, matches: r.matches } : r)}`),
+      ...records.map((r) => `record: ${JSON.stringify(quarantined || opt.hideText ? { ref: r.ref, matches: r.matches } : r)}`),
+      ...(quarantined ? [] : hints.map((h) => `learned next: ${h}`)),
       ...(snap.unsupported.length > 0 ? [`not readable: ${snap.unsupported.join(", ")}`] : []),
       ...(withText ? [...texts.filter(Boolean).map((t) => `text: ${t}`), ...files.map((f) => `file ${f.name}: ${f.text}`)] : []),
     ];
     return wrapUntrusted(clip(lines.join("\n"), LIMIT.total));
   };
-  const sendText = (): boolean => opt.mode === "standard" && !quarantined;
+  const sendText = (): boolean => opt.mode === "standard" && !quarantined && !opt.hideText;
   let view = render(sendText());
 
   let shield: SafeView["shield"] = "off";
