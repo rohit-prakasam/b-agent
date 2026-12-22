@@ -1,0 +1,324 @@
+import type { ControlInfo, ControlKind, FormInfo, RecordInfo, Snapshot } from "../core/types.js";
+
+export type PerformResult = "done" | "stale" | "blocked" | "no_effect";
+
+export interface PageReader {
+  snapshot(): Snapshot;
+  /** Refuses if the page changed since `viewId`. Never retries. */
+  perform(viewId: string, ref: string, action: "click" | "fill", value: string | null): PerformResult;
+  /** Highlights a control and reports when the user really presses it. */
+  armPress(viewId: string, ref: string): boolean;
+  pressState(): "waiting" | "pressed" | "none";
+  disarm(): void;
+  /** Runs `cb` once when the user touches the page. */
+  onUserInput(cb: () => void): () => void;
+}
+
+const HIDDEN_LABEL = "aria-hidden";
+const cut = (s: string | null | undefined, n: number): string => (s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
+
+/** FNV-1a. Detects page changes; approval binding uses SHA-256. */
+function hash(s: string): string {
+  let a = 0x811c9dc5, b = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    a = Math.imul(a ^ s.charCodeAt(i), 0x01000193);
+    b = Math.imul(b + s.charCodeAt(i), 0x5bd1e995) ^ (b >>> 13);
+  }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+
+export function createPageReader(doc: Document = document): PageReader {
+  const win = doc.defaultView as Window & typeof globalThis;
+  const docId = Math.random().toString(36).slice(2, 10);
+  let els = new Map<string, HTMLElement>();
+  let armed: { el: HTMLElement; box: HTMLElement; pressed: boolean; off: () => void } | null = null;
+
+  function* walk(root: ParentNode): Generator<HTMLElement> {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>("*"))) {
+      if (armed && el === armed.box) continue;
+      yield el;
+      if (el.shadowRoot) yield* walk(el.shadowRoot);
+    }
+  }
+
+  const rgb = (c: string): number[] => (c.match(/[\d.]+/g) ?? []).map(Number);
+  function visible(el: Element): boolean {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    if (r.right + win.scrollX < 0 || r.bottom + win.scrollY < 0 || r.left > win.innerWidth + 4000) return false;
+    const css = win.getComputedStyle(el);
+    if (css.visibility !== "visible" || css.display === "none") return false;
+    for (let p: Element | null = el; p; p = p.parentElement ?? ((p.getRootNode() as ShadowRoot).host ?? null)) if (Number(win.getComputedStyle(p).opacity) < 0.1) return false;
+    return true;
+  }
+  /** Text a person cannot read: tiny, clipped, or the same colour as its background. */
+  function unreadable(el: Element): boolean {
+    if (!visible(el)) return true;
+    const css = win.getComputedStyle(el);
+    if (parseFloat(css.fontSize) < 5 || css.clip === "rect(0px, 0px, 0px, 0px)" || /inset\((50|100)%/.test(css.clipPath) || parseFloat(css.textIndent) < -500) return true;
+    const fg = rgb(css.color);
+    if ((fg[3] ?? 1) < 0.1) return true;
+    for (let p: Element | null = el; p; p = p.parentElement) {
+      const s = win.getComputedStyle(p);
+      if (s.backgroundImage !== "none") return false;
+      const bg = rgb(s.backgroundColor);
+      if ((bg[3] ?? 1) > 0.5) return [0, 1, 2].every((i) => Math.abs((fg[i] ?? 0) - (bg[i] ?? 0)) < 12);
+    }
+    return [0, 1, 2].every((i) => (fg[i] ?? 0) > 243);
+  }
+  function reachable(el: HTMLElement): boolean {
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    // Off-screen parts are scrolled into view before use and tested again.
+    if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return true;
+    const root = el.getRootNode() as Document | ShadowRoot;
+    const hit = root.elementFromPoint(x, y);
+    if (!hit) return false;
+    if (armed && hit === armed.box) return true;
+    return el === hit || el.contains(hit) || (hit instanceof win.HTMLLabelElement && hit.control === el) || (hit.contains(el) && hit.closest("a,button,label") !== null);
+  }
+
+  /** Visible text only, so a hidden span cannot disguise a control. */
+  function shownText(el: Element, max: number): string {
+    let out = "";
+    const visit = (n: Node): void => {
+      if (out.length > max) return;
+      if (n.nodeType === 3) out += n.nodeValue ?? "";
+      else if (n instanceof win.Element) {
+        if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SELECT|TEXTAREA)$/.test(n.tagName)) return;
+        const css = win.getComputedStyle(n);
+        if (css.display === "none" || css.visibility === "hidden" || Number(css.opacity) < 0.1 || parseFloat(css.fontSize) < 5) return;
+        if (css.display !== "inline") out += " ";
+        n.childNodes.forEach(visit);
+        if (css.display !== "inline") out += " ";
+      }
+    };
+    visit(el);
+    return cut(out, max);
+  }
+
+  function labelOf(el: HTMLElement): string {
+    const shown = shownText(el, 120);
+    if (shown) return shown;
+    const i = el as HTMLInputElement;
+    if (el.tagName === "INPUT" && /^(submit|button|reset)$/.test(i.type)) return cut(i.value || i.type, 120);
+    const by = el.getAttribute("aria-labelledby");
+    const root = el.getRootNode() as Document | ShadowRoot;
+    const text = by ? by.split(/\s+/).map((id) => { const t = root.getElementById(id); return t ? shownText(t, 120) : ""; }).join(" ") : "";
+    const lab = "labels" in el && i.labels?.[0] ? shownText(i.labels[0], 120) : "";
+    return cut(text || lab || el.getAttribute("aria-label") || i.placeholder || el.title || el.querySelector("img")?.alt || i.name, 120);
+  }
+
+  function kindOf(el: HTMLElement): ControlKind | null {
+    if (el instanceof win.HTMLAnchorElement) return el.hasAttribute("href") ? "link" : el.getAttribute("role") === "button" ? "button" : null;
+    if (el instanceof win.HTMLButtonElement) return el.type === "submit" && el.form ? "submit" : "button";
+    if (el instanceof win.HTMLSelectElement) return "select";
+    if (el instanceof win.HTMLTextAreaElement) return "text";
+    if (el instanceof win.HTMLInputElement) {
+      if (el.type === "hidden") return null;
+      if (el.type === "password") return "secret";
+      if (el.type === "submit" || el.type === "image") return el.form ? "submit" : "button";
+      if (el.type === "button" || el.type === "reset") return "button";
+      if (el.type === "checkbox" || el.type === "radio" || el.type === "file") return el.type;
+      return "text";
+    }
+    if (el.isContentEditable && el.getAttribute("contenteditable") !== null) return "text";
+    const role = el.getAttribute("role");
+    return role === "button" || role === "menuitem" || role === "tab" ? "button" : role === "link" ? "button" : null;
+  }
+
+  function formOf(el: HTMLElement): FormInfo | null {
+    const f = (el as HTMLInputElement).form ?? null;
+    if (!f) return null;
+    const btn = el as HTMLButtonElement;
+    // A page can shadow form.action with a field called "action", so read attributes.
+    const attr = (n: string): string => f.getAttribute(n) ?? "";
+    const action = btn.hasAttribute("formaction") ? btn.getAttribute("formaction") ?? "" : attr("action");
+    const method = (btn.getAttribute("formmethod") ?? attr("method")).toLowerCase();
+    let url = "";
+    try { url = new URL(action || doc.URL, doc.baseURI).href; } catch { /* reported as empty */ }
+    const names: string[] = [];
+    let values = "";
+    for (const x of Array.from(win.HTMLFormElement.prototype.querySelectorAll.call(f, "input,select,textarea")) as HTMLInputElement[]) {
+      if (!x.name || x.disabled) continue;
+      if ((x.type === "checkbox" || x.type === "radio") && !x.checked) continue;
+      if (/^(submit|button|image|reset)$/.test(x.type) && x !== el) continue;
+      names.push(x.name);
+      if (x.type !== "password") values += `${x.name}\u0000${x.value}\u0001`;
+    }
+    if (btn.name && !names.includes(btn.name)) { names.push(btn.name); values += `${btn.name}\u0000${btn.value}\u0001`; }
+    return {
+      method: method === "post" ? "post" : method === "dialog" ? "dialog" : "get",
+      action: url, fieldNames: names, valuesKey: hash(values),
+      scripted: f.hasAttribute("onsubmit") || el.hasAttribute("onclick") || /^javascript:/i.test(action),
+    };
+  }
+
+  const RECORD = "tr,li,article,[role=row],[role=listitem],[role=article],[data-record],.card";
+  function snapshot(): Snapshot {
+    const next = new Map<string, HTMLElement>();
+    const controls: ControlInfo[] = [];
+    const records: RecordInfo[] = [];
+    const recRef = new Map<Element, string>();
+    const headings: string[] = [];
+    const texts: string[] = [];
+    const hiddenTexts: string[] = [];
+    const unsupported = new Set<string>();
+    let otp = false, payment = false, captcha = false, secret = false;
+
+    const refRecord = (el: Element): string | null => {
+      const r = el.closest(RECORD);
+      if (!r || !visible(r)) return null;
+      let ref = recRef.get(r);
+      if (!ref) {
+        ref = `r${records.length + 1}`;
+        recRef.set(r, ref);
+        const cells: Record<string, string> = {};
+        if (r instanceof win.HTMLTableRowElement) {
+          const head = r.closest("table")?.querySelector("thead tr, tr:has(th)");
+          const names = head && head !== r ? Array.from(head.children).map((h) => shownText(h, 40)) : [];
+          Array.from(r.cells).forEach((c, i) => { cells[names[i] || `column ${i + 1}`] = shownText(c, 120); });
+        } else {
+          r.querySelectorAll("dt").forEach((dt) => { const dd = dt.nextElementSibling; if (dd?.tagName === "DD") cells[shownText(dt, 40)] = shownText(dd, 120); });
+        }
+        const h = r.querySelector("h1,h2,h3,h4,h5,h6,[role=heading]");
+        records.push({ ref, heading: h ? shownText(h, 120) : "", text: shownText(r, 400), cells });
+      }
+      return ref;
+    };
+
+    for (const el of walk(doc)) {
+      const tag = el.tagName;
+      if (tag === "IFRAME" || tag === "FRAME") {
+        const src = (el as HTMLIFrameElement).src;
+        if (/captcha|turnstile|challenges\.cloudflare/i.test(src)) captcha ||= visible(el);
+        else if (/stripe|razorpay|paypal|paytm|payu|cashfree|checkout/i.test(src)) payment ||= visible(el);
+        if (visible(el)) unsupported.add("embedded frame");
+        continue;
+      }
+      if (tag === "CANVAS" && visible(el) && el.getBoundingClientRect().width > 200) unsupported.add("drawn content");
+      if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|META|LINK|TITLE|OPTION|BR)$/.test(tag) || el.closest("head")) continue;
+
+      const kind = kindOf(el);
+      if (kind) {
+        if (!visible(el) && !(((el as HTMLInputElement).labels?.length ?? 0) > 0 && (kind === "checkbox" || kind === "radio"))) continue;
+        const input = el as HTMLInputElement;
+        const ref = `c${next.size + 1}`;
+        next.set(ref, el);
+        const auto = (el.getAttribute("autocomplete") ?? "").toLowerCase();
+        const label = labelOf(el);
+        const name = el.getAttribute("name") ?? "";
+        const hint = `${label} ${name} ${el.id}`;
+        if (kind === "secret") secret = true;
+        if (kind === "text" && (auto.includes("one-time-code") || /\b(otp|one[- ]time|verification code)\b/i.test(hint))) otp = true;
+        if (auto.startsWith("cc-") || /\b(card ?number|cvv|cvc|upi id|vpa)\b/i.test(hint.replace(/[_-]/g, " "))) payment = true;
+        const on = kind === "checkbox" || kind === "radio";
+        controls.push({
+          ref, kind, label, name, autocomplete: auto,
+          enabled: !(input.disabled || el.getAttribute("aria-disabled") === "true" || input.readOnly === true || el.closest("[inert]") !== null),
+          reachable: reachable(el), filled: on ? input.checked : (kind === "text" || kind === "select" || kind === "secret") && (input.value ?? el.textContent ?? "") !== "",
+          required: input.required === true || el.getAttribute("aria-required") === "true",
+          options: el instanceof win.HTMLSelectElement ? Array.from(el.options).slice(0, 200).map((o) => cut(o.text, 80)) : [],
+          href: el instanceof win.HTMLAnchorElement ? el.href : null, recordRef: refRecord(el), form: formOf(el),
+        });
+        continue;
+      }
+      const own = cut(Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join(" "), 600);
+      if (el.matches(RECORD) && visible(el)) refRecord(el);
+      if (own.length < 2) continue;
+      if (unreadable(el)) { if (own.length > 11 && hiddenTexts.length < 200) hiddenTexts.push(own); continue; }
+      if (/^H[1-3]$/.test(tag) || el.getAttribute("role") === "heading") { headings.push(shownText(el, 160)); continue; }
+      if (el.closest("a,button,label,select,h1,h2,h3")) continue;
+      if (texts.length < 300) texts.push(own);
+    }
+    // Attributes and comments never reach a reader's eyes, but attackers use them.
+    for (const el of walk(doc)) {
+      for (const a of ["aria-label", "title", "alt", "placeholder", HIDDEN_LABEL]) {
+        const v = el.getAttribute(a);
+        if (v && v.length > 24 && hiddenTexts.length < 300) hiddenTexts.push(cut(v, 600));
+      }
+    }
+    const it = doc.createTreeWalker(doc, 128);
+    while (it.nextNode() && hiddenTexts.length < 300) { const v = cut(it.currentNode.nodeValue, 600); if (v.length > 24) hiddenTexts.push(v); }
+
+    els = next;
+    const key = JSON.stringify([doc.URL, controls, records.map((r) => r.text)]);
+    return {
+      viewId: `${docId}-${hash(key)}`, url: doc.URL, title: cut(doc.title, 160), headings, controls, records, texts, hiddenTexts,
+      signals: { login: secret, otp, captcha, payment }, unsupported: [...unsupported],
+    };
+  }
+
+  function current(viewId: string, ref: string): HTMLElement | null {
+    if (snapshot().viewId !== viewId) return null;
+    const el = els.get(ref);
+    return el?.isConnected ? el : null;
+  }
+
+  function disarm(): void {
+    armed?.off();
+    armed?.box.remove();
+    armed = null;
+  }
+
+  return {
+    snapshot,
+    perform(viewId, ref, action, value) {
+      const el = current(viewId, ref);
+      if (!el) return "stale";
+      const input = el as HTMLInputElement;
+      if (input.disabled) return "blocked";
+      el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      if (!reachable(el)) return "blocked";
+      if (action === "click") {
+        const was = input.checked;
+        el.click();
+        return (input.type === "checkbox" || input.type === "radio") && input.checked === was && !was ? "no_effect" : "done";
+      }
+      if (value === null || input.type === "password" || input.type === "file") return "blocked";
+      el.focus({ preventScroll: true });
+      if (el instanceof win.HTMLSelectElement) {
+        const want = value.trim().toLowerCase();
+        const hits = Array.from(el.options).filter((o) => !o.disabled && (o.text.trim().toLowerCase() === want || o.value.toLowerCase() === want));
+        if (hits.length !== 1) return "no_effect";
+        el.value = (hits[0] as HTMLOptionElement).value;
+      } else if (el instanceof win.HTMLInputElement || el instanceof win.HTMLTextAreaElement) {
+        // Use the native setter so frameworks that wrap `value` notice the change.
+        const proto = el instanceof win.HTMLInputElement ? win.HTMLInputElement.prototype : win.HTMLTextAreaElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, value);
+      } else el.textContent = value;
+      el.dispatchEvent(new win.InputEvent("input", { bubbles: true, composed: true, data: value, inputType: "insertText" }));
+      el.dispatchEvent(new win.Event("change", { bubbles: true }));
+      return ("value" in el ? input.value !== "" : el.textContent === value) ? "done" : "no_effect";
+    },
+    armPress(viewId, ref) {
+      disarm();
+      const el = current(viewId, ref);
+      if (!el) return false;
+      el.scrollIntoView({ block: "center", behavior: "instant" });
+      const box = doc.createElement("div");
+      const place = (): void => {
+        const r = el.getBoundingClientRect();
+        box.style.cssText = `position:fixed!important;pointer-events:none!important;z-index:2147483647!important;left:${r.left - 6}px;top:${r.top - 6}px;width:${r.width + 12}px;height:${r.height + 12}px;border:3px solid #111;border-radius:12px;box-shadow:0 0 0 3px #fff;box-sizing:border-box`;
+      };
+      place();
+      doc.documentElement.appendChild(box);
+      const state = { el, box, pressed: false, off: () => { win.removeEventListener("click", hit, true); win.removeEventListener("scroll", place, true); win.removeEventListener("resize", place); } };
+      const hit = (e: Event): void => { if (e.isTrusted && e.composedPath().includes(el)) state.pressed = true; };
+      win.addEventListener("click", hit, true);
+      win.addEventListener("scroll", place, true);
+      win.addEventListener("resize", place);
+      armed = state;
+      return true;
+    },
+    pressState: () => (!armed ? "none" : armed.pressed ? "pressed" : "waiting"),
+    disarm,
+    onUserInput(cb) {
+      const f = (e: Event): void => { if (e.isTrusted) { off(); cb(); } };
+      const types = ["pointerdown", "keydown"] as const;
+      const off = (): void => types.forEach((t) => win.removeEventListener(t, f, true));
+      types.forEach((t) => win.addEventListener(t, f, true));
+      return off;
+    },
+  };
+}

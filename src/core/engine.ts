@@ -1,0 +1,452 @@
+import type { Planner } from "../llm/adapters.js";
+import { ModelError } from "../llm/adapters.js";
+import { PROMPT_VERSION } from "../llm/prompt.js";
+import type { PageReader, PerformResult } from "../page-reader/index.js";
+import { DEFAULT_LIMITS, type Limits } from "./config.js";
+import { bindEvidence, effectOf, prerequisites, verifyOutcome, type Binding, type SiteAdapter } from "./effects.js";
+import { digest } from "./fingerprint.js";
+import { Journal, JournalError, type GoalOutcome, type RunRecord } from "./journal.js";
+import { buildSafeView, plannerInput, type AttachmentText, type PromptShield, type SafeView } from "./planner-input.js";
+import { decide, deniedByProfile } from "./policy.js";
+import { InvalidProposal, parseProposal } from "./schema.js";
+import { mentions } from "./text.js";
+import type { ControlInfo, Goal, PrivacyMode, ProfileName, Proposal, Snapshot, Status } from "./types.js";
+import { checkUrl } from "./url.js";
+
+/** Page access supplied by each app. Every method may reject if the page is gone. */
+export interface Driver {
+  readonly requestInspectable: boolean;
+  observe(): Promise<Snapshot>;
+  perform(viewId: string, ref: string, action: "click" | "fill", value: string | null): Promise<PerformResult>;
+  armPress(viewId: string, ref: string): Promise<boolean>;
+  pressState(): Promise<ReturnType<PageReader["pressState"]>>;
+  disarm(): Promise<void>;
+}
+
+export interface ActionSummary {
+  readonly goal: Goal;
+  readonly site: string;
+  readonly control: string;
+  readonly item: string;
+  readonly fields: readonly string[];
+  readonly evidence: Binding["evidence"];
+  readonly why: string;
+  readonly quarantined: boolean;
+}
+
+/** Everything that needs a person. The host never answers on the user's behalf. */
+export interface UserPort {
+  status(status: Status, detail: string): void;
+  approve(a: ActionSummary, signal: AbortSignal): Promise<boolean>;
+  /** The user presses the site's button. "cancel" means they chose not to. */
+  press(a: ActionSummary, pressed: Promise<void>, signal: AbortSignal): Promise<"continue" | "cancel">;
+  release(site: string, valueNames: readonly string[], signal: AbortSignal): Promise<boolean>;
+  /** Sign-in, one-time code, CAPTCHA or missing details. Resolves when the user continues. */
+  takeOver(reason: "NEEDS_LOGIN" | "NEEDS_OTP" | "NEEDS_CAPTCHA" | "NEEDS_DETAILS", detail: string, signal: AbortSignal): Promise<boolean>;
+  notices(texts: readonly string[]): void;
+}
+
+export interface EngineDeps {
+  readonly journal: Journal;
+  readonly driver: Driver;
+  readonly planner: Planner;
+  readonly user: UserPort;
+  readonly profileValues: Readonly<Record<string, string>>;
+  readonly profile: ProfileName;
+  readonly privacyMode: PrivacyMode;
+  readonly limits?: Partial<Limits>;
+  readonly adapters?: readonly SiteAdapter[];
+  readonly shield?: PromptShield | null;
+  readonly attachments?: () => readonly AttachmentText[];
+  /** Origins exempt from public-address rules, such as the local demo portal. */
+  readonly exemptOrigins?: readonly string[];
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly newId?: () => string;
+}
+
+export class Stopped extends Error { constructor(readonly reason: string) { super(reason); } }
+
+const realSleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise((ok, no) => {
+  const t = setTimeout(() => { signal.removeEventListener("abort", stop); ok(); }, ms);
+  const stop = (): void => { clearTimeout(t); no(new Stopped("STOPPED")); };
+  if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+});
+
+export const effectKey = (origin: string, goal: Goal): string => digest([origin, goal.operation, goal.resource.toUpperCase().replace(/[^\p{L}\p{N}]/gu, "")]);
+
+export function newRun(input: {
+  runId: string; goals: readonly Goal[]; startUrl: string; origins: readonly string[]; profile: ProfileName; privacyMode: PrivacyMode; planner: string; now: number; hostRef?: string | null;
+}): RunRecord {
+  return {
+    runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
+    goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
+    versions: { core: "0.1.0", prompt: PROMPT_VERSION, planner: input.planner },
+  };
+}
+
+/** Which saved detail a field asks for. Used to stop a value going into the wrong field. */
+const FIELD_KINDS: readonly (readonly [RegExp, RegExp])[] = [
+  [/e-?mail/i, /e-?mail/i], [/phone|mobile|tel\b|whatsapp/i, /phone|mobile|tel/i], [/pin ?code|postal|zip/i, /pin|postal|zip/i],
+  [/\baddress|street/i, /address|street/i], [/\bcity|town/i, /city|town/i], [/birth|\bdob\b/i, /birth|dob/i],
+];
+export function valueFits(name: string, c: ControlInfo): boolean {
+  const field = `${c.label} ${c.name.replace(/[_-]/g, " ")} ${c.autocomplete}`;
+  const words = name.replace(/([A-Z])/g, " $1");
+  for (const [f, v] of FIELD_KINDS) if (f.test(field) || v.test(words)) return f.test(field) && v.test(words);
+  return true;
+}
+
+export class Engine {
+  private readonly limits: Limits;
+  private readonly now: () => number;
+  private readonly sleep: NonNullable<EngineDeps["sleep"]>;
+  private readonly newId: () => string;
+  private readonly released = new Set<string>();
+
+  constructor(private readonly d: EngineDeps) {
+    this.limits = { ...DEFAULT_LIMITS, ...d.limits };
+    this.now = d.now ?? Date.now;
+    this.sleep = d.sleep ?? realSleep;
+    this.newId = d.newId ?? (() => globalThis.crypto.randomUUID());
+  }
+
+  /** Runs or resumes. Any approval from before the call is void. */
+  async run(runId: string, signal: AbortSignal): Promise<RunRecord> {
+    const { journal, user } = this.d;
+    let run = await journal.getRun(runId);
+    if (!run) throw new Error("run not found");
+    await journal.voidUnused(runId);
+    try {
+      run = await this.recover(run, signal);
+      run = await this.loop(run, signal);
+      const all = run.goals.map((g) => run!.outcomes[g.goalId]?.status ?? "NOT_DONE");
+      const status: Status = all.includes("UNKNOWN") ? "UNKNOWN" : all.includes("NOT_DONE") ? "NOT_DONE" : all.includes("AT_PAYMENT") ? "AT_PAYMENT" : "DONE";
+      run = await journal.updateRun(runId, { status });
+      await journal.log(runId, "finished", { status });
+      user.status(status, "");
+      return run;
+    } catch (e) {
+      await this.d.driver.disarm().catch(() => undefined);
+      await journal.voidUnused(runId);
+      const reason = signal.aborted ? "STOPPED" : e instanceof Stopped ? e.reason : e instanceof ModelError ? `MODEL_${e.code}` : "INTERNAL_ERROR";
+      const open = (await journal.unresolved({ runId })).length > 0;
+      run = await journal.updateRun(runId, { status: open ? "UNKNOWN" : "NOT_DONE" });
+      await journal.log(runId, "stopped", { reason });
+      user.status(run.status, reason);
+      return run;
+    }
+  }
+
+  private async outcome(run: RunRecord, goalId: string, o: GoalOutcome): Promise<RunRecord> {
+    await this.d.journal.log(run.runId, "goal", { goalId, status: o.status, reason: o.reason });
+    const cur = await this.d.journal.getRun(run.runId);
+    return this.d.journal.updateRun(run.runId, { outcomes: { ...cur?.outcomes, [goalId]: o } });
+  }
+
+  /** After a restart, look first. An action that may have been sent is never sent again. */
+  private async recover(run: RunRecord, signal: AbortSignal): Promise<RunRecord> {
+    for (const op of await this.d.journal.unresolved({ runId: run.runId })) {
+      const goal = run.goals.find((g) => g.goalId === op.goalId);
+      if (!goal) continue;
+      run = await this.settle(run, goal, op.operationId, null, signal);
+    }
+    return run;
+  }
+
+  private async observe(run: RunRecord): Promise<Snapshot> {
+    const snap = await this.d.driver.observe();
+    const ok = checkUrl(snap.url, { approved: run.origins, exempt: this.d.exemptOrigins ?? [] });
+    if (!ok.ok) throw new Stopped("LEFT_APPROVED_SITE");
+    return snap;
+  }
+
+  private async loop(run: RunRecord, signal: AbortSignal): Promise<RunRecord> {
+    const { journal, user, planner, driver } = this.d;
+    const goals = new Map(run.goals.map((g) => [g.goalId, g]));
+    const known = [...Object.values(this.d.profileValues), ...run.goals.flatMap((g) => Object.values(g.params))];
+    const started = this.now();
+    const spent = run.activeMs;
+    let waited = 0;
+    /** Time spent waiting for the user does not count against the task. */
+    const waiting = async <T>(p: Promise<T>): Promise<T> => { const t = this.now(); try { return await p; } finally { waited += this.now() - t; } };
+    let feedback: string[] = [];
+    let feedbackView = "";
+    let refreshes = 0;
+    let badOutput = 0;
+
+    for (;;) {
+      if (signal.aborted) throw new Stopped("STOPPED");
+      const cur = await journal.getRun(run.runId);
+      if (!cur) throw new Stopped("RUN_DELETED");
+      run = cur;
+      // Stop goals whose dependency did not finish. Independent goals continue.
+      for (const g of run.goals) {
+        const bad = g.dependsOn.find((d) => run.outcomes[d] && run.outcomes[d]?.status !== "DONE");
+        if (bad && !run.outcomes[g.goalId]) run = await this.outcome(run, g.goalId, { status: "NOT_DONE", reason: "DEPENDENCY_FAILED", evidence: [] });
+        if (!run.outcomes[g.goalId] && deniedByProfile(run.profile, g)) run = await this.outcome(run, g.goalId, { status: "NOT_DONE", reason: "PROFILE_DENIED", evidence: [] });
+      }
+      const open = run.goals.filter((g) => !run.outcomes[g.goalId]);
+      if (open.length === 0) return run;
+
+      const activeMs = spent + this.now() - started - waited;
+      if (run.steps >= this.limits.steps) throw new Stopped("STEP_LIMIT");
+      if (activeMs > this.limits.activeMs) throw new Stopped("TIME_LIMIT");
+      if (run.tokens >= this.limits.modelTokens) throw new Stopped("TOKEN_LIMIT");
+      run = await journal.updateRun(run.runId, { steps: run.steps + 1, activeMs, status: "RUNNING" });
+      user.status("RUNNING", "");
+
+      const snap = await this.observe(run);
+      const need = snap.signals.captcha ? "NEEDS_CAPTCHA" as const : snap.signals.otp ? "NEEDS_OTP" as const : snap.signals.login ? "NEEDS_LOGIN" as const : null;
+      if (need) {
+        await journal.updateRun(run.runId, { status: need });
+        user.status(need, "");
+        if (!await waiting(user.takeOver(need, "", signal))) throw new Stopped("USER_STOPPED");
+        await journal.log(run.runId, "user_took_over", { reason: need });
+        continue;
+      }
+      const atPay = open.find((g) => g.operation === "REACH_PAYMENT");
+      if (atPay && snap.signals.payment) {
+        run = await this.outcome(run, atPay.goalId, { status: "AT_PAYMENT", reason: "PAYMENT_PAGE", evidence: [snap.url] });
+        continue;
+      }
+
+      const view: SafeView = await buildSafeView(snap, { mode: run.privacyMode, known, goals: open, shield: this.d.shield ?? null, attachments: this.d.attachments?.() ?? [] });
+      if (view.withheld.length > 0) user.notices(view.withheld);
+      if (feedbackView !== snap.viewId) { feedback = []; feedbackView = snap.viewId; }
+      const valueRefs = [
+        ...Object.keys(this.d.profileValues).filter((k) => this.d.profileValues[k]).map((k) => `profile.${k}`),
+        ...new Set(open.flatMap((g) => Object.keys(g.params).map((k) => `goal.${k}`))),
+      ];
+      const refs = new Set(snap.controls.map((c) => c.ref));
+      const input = plannerInput(view, { goals: run.goals, doneGoals: Object.keys(run.outcomes), valueRefs, viewId: snap.viewId, controlRefs: refs, feedback });
+
+      let proposal: Proposal;
+      try {
+        const reply = await planner.propose(input, signal);
+        run = await journal.updateRun(run.runId, { tokens: run.tokens + reply.tokens });
+        proposal = parseProposal(reply.output, refs);
+        badOutput = 0;
+      } catch (e) {
+        if (!(e instanceof InvalidProposal || (e instanceof ModelError && e.code === "BAD_OUTPUT"))) throw e;
+        if (++badOutput > this.limits.invalidOutputRetries) throw new Stopped("MODEL_BAD_OUTPUT");
+        feedback.push(e instanceof InvalidProposal ? e.detail : "not valid JSON");
+        continue;
+      }
+
+      const goal = goals.get(proposal.goalId);
+      if (!goal || run.outcomes[goal.goalId]) { feedback.push("goal is unknown or already closed"); if (feedback.length > 6) throw new Stopped("NO_PROGRESS"); continue; }
+
+      if (proposal.step === "finish") {
+        run = await this.finish(run, goal, proposal, snap);
+        continue;
+      }
+      const control = snap.controls.find((c) => c.ref === proposal.controlRef) as ControlInfo;
+      const isField = control.kind === "text" || control.kind === "select";
+      const value = this.resolve(goal, proposal.valueRef);
+      const effect = effectOf(control, goal);
+      const bind = proposal.step === "act" ? bindEvidence(goal, control, snap, run.origins, this.d.adapters) : null;
+      const origin = new URL(snap.url).origin;
+      const linkOk = control.kind !== "link" || !control.href || !/^https?:/i.test(control.href) || checkUrl(control.href, { approved: run.origins, exempt: this.d.exemptOrigins ?? [] }).ok;
+      const key = effectKey(origin, goal);
+      const releaseKey = `${origin} ${proposal.valueRef}`;
+      const decision = decide(goals, proposal, {
+        currentView: snap.viewId, originOk: linkOk, accountOk: true, servicesOk: true,
+        evidence: bind?.evidence ?? "L3",
+        // A step that does not fit its control is treated as an effect mismatch, not guessed around.
+        controlEffect: !control.enabled || !control.reachable || bind?.mismatch === true ? "forbidden" : effect,
+        prerequisites: bind ? prerequisites(goal, snap, bind.record) : {},
+        deniedByProfile: deniedByProfile(run.profile, goal),
+        releaseNeeded: proposal.step !== "act" && (proposal.valueRef?.startsWith("profile.") ?? false),
+        releaseGranted: this.released.has(releaseKey),
+        unresolvedWrite: proposal.step === "act" && (await journal.unresolved({ effectKey: key })).length > 0,
+        valuesTrusted: isField ? value !== null && valueFits(proposal.valueRef?.split(".")[1] ?? "", control) : value === null,
+        pageQuarantined: view.quarantined, requestInspectable: driver.requestInspectable,
+      });
+      await journal.log(run.runId, "decision", { step: proposal.step, operation: proposal.operation, verdict: decision.verdict, reason: decision.reason, evidence: bind?.evidence ?? null, risk: view.riskScore });
+
+      const refuse = (why: string): void => {
+        feedback.push(`${control.ref} ${why}`);
+        if (feedback.length > 8) throw new Stopped("NO_PROGRESS");
+      };
+      switch (decision.verdict) {
+        case "DENY":
+          if (decision.reason === "PREREQUISITE_FAILED" || decision.reason === "PENDING_EFFECT") {
+            run = await this.outcome(run, goal.goalId, { status: decision.reason === "PENDING_EFFECT" ? "UNKNOWN" : "NOT_DONE", reason: decision.reason, evidence: bind?.record ? [bind.record.text] : [] });
+          } else refuse(decision.reason);
+          break;
+        case "REFRESH":
+          if (++refreshes > this.limits.refreshesPerStep) {
+            run = await this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: decision.reason, evidence: [] });
+            refreshes = 0;
+          } else await this.sleep(400, signal);
+          break;
+        case "REQUEST_RELEASE": {
+          const name = proposal.valueRef?.split(".")[1] ?? "";
+          if (await waiting(user.release(origin, [name], signal))) this.released.add(releaseKey);
+          else refuse("the user did not release this value");
+          break;
+        }
+        case "ALLOW": {
+          refreshes = 0;
+          const r = await driver.perform(snap.viewId, control.ref, isField ? "fill" : "click", value);
+          if (r === "stale") { if (++refreshes > this.limits.refreshesPerStep) throw new Stopped("PAGE_KEEPS_CHANGING"); break; }
+          if (r !== "done") { refuse(`control is ${r}`); break; }
+          await this.sleep(isField ? 50 : 500, signal);
+          if (proposal.step === "act") run = await this.verifyLight(run, goal, snap, signal);
+          break;
+        }
+        case "CONFIRM":
+        case "HAND_OFF": {
+          const b = bind ?? { evidence: "L3" as const, record: null, why: "The effect of this button is not known", mismatch: false };
+          run = await waiting(this.consequential(run, goal, control, snap, b, view.quarantined, decision.verdict === "HAND_OFF", proposal.step === "act", signal));
+          break;
+        }
+      }
+    }
+  }
+
+  private resolve(goal: Goal, ref: string | null): string | null {
+    if (!ref) return null;
+    const [scope, name] = ref.split(".") as [string, string];
+    const from = scope === "goal" ? goal.params : this.d.profileValues;
+    return Object.hasOwn(from, name) ? from[name] || null : null;
+  }
+
+  /** "Finish" is a claim. It counts only when trusted code finds the evidence. */
+  private async finish(run: RunRecord, goal: Goal, p: Proposal, snap: Snapshot): Promise<RunRecord> {
+    if (goal.operation === "READ") {
+      const recs = snap.records.filter((r) => p.evidenceRefs.includes(r.ref));
+      const about = recs.filter((r) => mentions(r.text, goal.resource) || goal.resource.split(/\s+/).filter((w) => w.length > 3).some((w) => mentions(r.text, w)));
+      return this.outcome(run, goal.goalId, about.length > 0
+        ? { status: "DONE", reason: "FOUND", evidence: about.slice(0, 5).map((r) => r.text) }
+        : { status: "NOT_DONE", reason: "NOT_FOUND", evidence: [] });
+    }
+    const v = verifyOutcome(goal, null, snap);
+    const isForm = goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE";
+    return this.outcome(run, goal.goalId, v.state === "APPLIED" && !isForm
+      ? { status: "DONE", reason: "ALREADY_DONE", evidence: v.evidence }
+      : { status: "NOT_DONE", reason: "NO_EVIDENCE", evidence: [] });
+  }
+
+  /** Result of an allowed, reversible act such as adding to a cart. */
+  private async verifyLight(run: RunRecord, goal: Goal, before: Snapshot, signal: AbortSignal): Promise<RunRecord> {
+    for (let i = 0; i < 6; i++) {
+      const v = verifyOutcome(goal, before, await this.observe(run));
+      if (v.state !== "UNCLEAR") return this.outcome(run, goal.goalId, { status: v.state === "APPLIED" ? "DONE" : "NOT_DONE", reason: v.state, evidence: v.evidence });
+      await this.sleep(500, signal);
+    }
+    return this.outcome(run, goal.goalId, { status: "UNKNOWN", reason: "CHECK_YOURSELF", evidence: [] });
+  }
+
+  private fingerprint(run: RunRecord, goal: Goal, c: ControlInfo, snap: Snapshot): string {
+    const u = new URL(snap.url);
+    return digest([
+      run.runId, goal.goalId, goal.operation, goal.resource, u.origin, u.pathname, c.kind, c.label,
+      c.form ? [c.form.method, c.form.action, c.form.fieldNames, c.form.valuesKey] : null,
+      snap.records.find((r) => r.ref === c.recordRef)?.text ?? null,
+    ]);
+  }
+
+  private async consequential(run: RunRecord, goal: Goal, c: ControlInfo, snap: Snapshot, bind: Binding, quarantined: boolean, userPress: boolean, isAct: boolean, signal: AbortSignal): Promise<RunRecord> {
+    const { journal, driver, user } = this.d;
+    const origin = new URL(snap.url).origin;
+    const operationId = this.newId();
+    const fingerprint = this.fingerprint(run, goal, c, snap);
+    const summary: ActionSummary = { goal, site: new URL(snap.url).host, control: c.label, item: bind.record?.text ?? "", fields: c.form?.fieldNames ?? [], evidence: bind.evidence, why: bind.why, quarantined };
+
+    if (!isAct) {
+      // A supporting button with an unknown effect: the user decides and presses it.
+      if (!await driver.armPress(snap.viewId, c.ref)) return run;
+      await journal.updateRun(run.runId, { status: "NEEDS_PRESS" });
+      user.status("NEEDS_PRESS", "");
+      const r = await user.press(summary, this.pressed(signal), signal);
+      await driver.disarm().catch(() => undefined);
+      if (r === "cancel") return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: "USER_REFUSED", evidence: [] });
+      return run;
+    }
+
+    try {
+      await journal.prepare({ operationId, runId: run.runId, goalId: goal.goalId, operation: goal.operation, resource: goal.resource, effectKey: effectKey(origin, goal), fingerprint, evidence: bind.evidence });
+    } catch (e) {
+      if (e instanceof JournalError && e.message === "PENDING_EFFECT") return this.outcome(run, goal.goalId, { status: "UNKNOWN", reason: "PENDING_EFFECT", evidence: [] });
+      throw e;
+    }
+
+    if (userPress) {
+      if (!await driver.armPress(snap.viewId, c.ref)) { await journal.transition(operationId, "CANCELLED"); return run; }
+      // Saved before the user can press, so a crash cannot lose the possibility.
+      await journal.transition(operationId, "HANDED_OVER");
+      await journal.updateRun(run.runId, { status: "NEEDS_PRESS" });
+      user.status("NEEDS_PRESS", "");
+      const answer = await user.press(summary, this.pressed(signal), signal);
+      if (answer === "cancel") {
+        const state = await driver.pressState().catch(() => "none" as const);
+        await driver.disarm().catch(() => undefined);
+        if (state === "waiting") {
+          // The page is unchanged and saw no press.
+          await journal.transition(operationId, "NOT_APPLIED");
+          return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: "USER_REFUSED", evidence: [] });
+        }
+      }
+      return this.settle(run, goal, operationId, snap, signal);
+    }
+
+    await journal.transition(operationId, "AWAITING_APPROVAL");
+    await journal.updateRun(run.runId, { status: "NEEDS_APPROVAL" });
+    user.status("NEEDS_APPROVAL", "");
+    if (!await user.approve(summary, signal)) {
+      await journal.transition(operationId, "REFUSED");
+      return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: "USER_REFUSED", evidence: [] });
+    }
+    const grant = this.newId();
+    await journal.approve(operationId, grant, this.limits.approvalTtlMs);
+    const fresh = await this.observe(run);
+    const same = fresh.controls.find((x) => x.ref === c.ref);
+    if (signal.aborted || !same || this.fingerprint(run, goal, same, fresh) !== fingerprint || !await journal.consume(grant, operationId, fingerprint)) {
+      await journal.voidUnused(run.runId);
+      await journal.log(run.runId, "approval_void", { operationId });
+      return run;
+    }
+    // From here the action may have been sent, whatever `perform` reports.
+    const r = await driver.perform(fresh.viewId, same.ref, "click", null).catch(() => "done" as const);
+    if (r === "stale" || r === "blocked") {
+      await journal.transition(operationId, "NOT_APPLIED");
+      return run;
+    }
+    return this.settle(run, goal, operationId, fresh, signal);
+  }
+
+  /** Resolves when the page saw a real press or was replaced after one. */
+  private async pressed(signal: AbortSignal): Promise<void> {
+    for (;;) {
+      await this.sleep(300, signal);
+      const s = await this.d.driver.pressState().catch(() => "none" as const);
+      if (s !== "waiting") return;
+    }
+  }
+
+  private async settle(run: RunRecord, goal: Goal, operationId: string, before: Snapshot | null, signal: AbortSignal): Promise<RunRecord> {
+    const { journal, user, driver } = this.d;
+    await journal.updateRun(run.runId, { status: "CHECKING" });
+    user.status("CHECKING", "");
+    const until = this.now() + this.limits.settleMs;
+    let evidence: readonly string[] = [];
+    let state: "APPLIED" | "NOT_APPLIED" | "UNCLEAR" = "UNCLEAR";
+    do {
+      await this.sleep(700, signal);
+      const after = await this.observe(run).catch((e: unknown) => { if (e instanceof Stopped) throw e; return null; });
+      if (after) {
+        const v = verifyOutcome(goal, before, after);
+        state = v.state; evidence = v.evidence;
+      }
+    } while (state === "UNCLEAR" && this.now() < until);
+    await driver.disarm().catch(() => undefined);
+    const op = (await journal.operations(run.runId)).find((o) => o.operationId === operationId);
+    const to = state === "APPLIED" ? "VERIFIED" as const : state === "NOT_APPLIED" ? "NOT_APPLIED" as const : "UNKNOWN" as const;
+    if (op && op.state !== to) await journal.transition(operationId, to);
+    return this.outcome(run, goal.goalId, to === "VERIFIED"
+      ? { status: goal.operation === "REACH_PAYMENT" ? "AT_PAYMENT" : "DONE", reason: "VERIFIED", evidence }
+      : { status: to === "UNKNOWN" ? "UNKNOWN" : "NOT_DONE", reason: to, evidence });
+  }
+}

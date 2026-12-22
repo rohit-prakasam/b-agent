@@ -1,0 +1,18 @@
+import type { SiteAdapter } from "../core/effects.js";
+import { mentions } from "../core/text.js";
+
+/** Reviewed adapter for the project's own demo portal, the only L1 site in version 1. */
+export function demoPortalAdapter(origin: string): SiteAdapter {
+  return {
+    id: "demo-portal@1", origin,
+    covers(goal, c, snap) {
+      const page = new URL(snap.url);
+      if (goal.operation !== "REGISTER_COURSE" || page.origin !== origin || !/\/courses(\.html)?$/.test(page.pathname) || !c.form) return false;
+      const action = new URL(c.form.action);
+      const rec = snap.records.find((r) => r.ref === c.recordRef);
+      return c.kind === "submit" && c.label === "Register" && c.form.method === "post" && !c.form.scripted &&
+        action.origin === origin && action.pathname === "/register" && c.form.fieldNames.join() === "course" &&
+        rec !== undefined && Object.keys(rec.cells)[0] === "Code" && mentions(rec.cells["Code"] ?? "", goal.resource);
+    },
+  };
+}
