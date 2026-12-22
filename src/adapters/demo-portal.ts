@@ -12,7 +12,8 @@ export function demoPortalAdapter(origin: string): SiteAdapter {
       const rec = snap.records.find((r) => r.ref === c.recordRef);
       return c.kind === "submit" && c.label === "Register" && c.form.method === "post" && !c.form.scripted &&
         action.origin === origin && action.pathname === "/register" && c.form.fieldNames.join() === "course" &&
-        rec !== undefined && Object.keys(rec.cells)[0] === "Code" && mentions(rec.cells["Code"] ?? "", goal.resource);
+        // Chrome re-sorts object keys when it returns script results, so never rely on column order.
+        rec !== undefined && mentions(rec.cells["Code"] ?? "", goal.resource);
     },
   };
 }

@@ -21,10 +21,13 @@ afterAll(async () => { await browser?.close(); await portal?.close(); });
 beforeEach(async () => { ctx = await browser.newContext(); page = await ctx.newPage(); portal.log.length = 0; });
 afterEach(() => ctx.close());
 
+/** Extension APIs return objects with sorted keys. Tests must survive that. */
+const sortKeys = <T>(v: T): T => (Array.isArray(v) ? v.map(sortKeys) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, sortKeys(x)])) : v) as T;
+
 class PlaywrightDriver implements A.Driver {
   requestInspectable = false;
   private async ready() { await page.waitForLoadState("domcontentloaded"); await page.evaluate(script); }
-  async observe() { await this.ready(); return page.evaluate(() => globalThis.__r.snapshot()); }
+  async observe() { await this.ready(); return sortKeys(await page.evaluate(() => globalThis.__r.snapshot())); }
   async perform(v: string, r: string, a: "click" | "fill", x: string | null) { await this.ready(); return page.evaluate(([v, r, a, x]) => globalThis.__r.perform(v!, r!, a as "click", x!), [v, r, a, x] as const); }
   async armPress(v: string, r: string) { await this.ready(); return page.evaluate(([v, r]) => globalThis.__r.armPress(v!, r!), [v, r] as const); }
   async pressState() { return page.evaluate(() => globalThis.__r?.pressState() ?? ("none" as const)); }
