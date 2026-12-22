@@ -131,6 +131,7 @@ describe("model adapters", () => {
     anthropic: { stop_reason: "end_turn", content: [{ type: "thinking", thinking: "" }, { type: "text", text: ok }], usage: { input_tokens: 5, output_tokens: 7 } },
     openai: { choices: [{ finish_reason: "stop", message: { content: ok } }], usage: { total_tokens: 12 } },
     gemini: { candidates: [{ finishReason: "STOP", content: { parts: [{ text: ok }] } }], usageMetadata: { totalTokenCount: 12 } },
+    groq: { choices: [{ finish_reason: "stop", message: { content: ok } }], usage: { total_tokens: 12 } },
     compatible: { choices: [{ finish_reason: "stop", message: { content: "```json\n" + ok + "\n```" } }], usage: { total_tokens: 12 } },
   };
   const cfg = (provider: A.ProviderId): A.ModelConfig => ({ provider, model: "m", apiKey: "KEY", ...(provider === "compatible" ? { baseUrl: "https://llm.example.com/v1" } : {}) });
@@ -142,10 +143,16 @@ describe("model adapters", () => {
     expect(seen![0]).not.toContain("KEY"); expect(seen![1].body as string).not.toContain("KEY"); expect(seen![1].redirect).toBe("error");
   });
   it.each([[401, "AUTH"], [429, "RATE_LIMIT"], [503, "UNAVAILABLE"], [400, "REJECTED"]])("maps %i to %s", async (status, code) => {
-    await expect(A.createPlanner(cfg("anthropic"), { fetch: async () => new Response("secret detail", { status }) }).propose(input, never)).rejects.toMatchObject({ code });
+    await expect(A.createPlanner(cfg("anthropic"), { waitMs: 0, fetch: async () => new Response("secret detail", { status }) }).propose(input, never)).rejects.toMatchObject({ code });
   });
   it.each([["refusal", "REFUSED"], ["max_tokens", "TRUNCATED"], ["schema_enforcement_failed", "BAD_OUTPUT"]])("stop reason %s is %s", async (stop_reason, code) => {
     await expect(A.createPlanner(cfg("anthropic"), { fetch: async () => Response.json({ stop_reason, content: [] }) }).propose(input, never)).rejects.toMatchObject({ code });
+  });
+  it("waits for a short rate limit, and reports a long one", async () => {
+    let n = 0;
+    const short: A.FetchLike = async () => (n++ === 0 ? new Response("", { status: 429, headers: { "retry-after": "0" } }) : Response.json(replies.groq));
+    expect((await A.createPlanner(cfg("groq"), { fetch: short }).propose(input, never)).tokens).toBe(12); expect(n).toBe(2);
+    await expect(A.createPlanner(cfg("groq"), { fetch: async () => new Response("", { status: 429, headers: { "retry-after": "3600" } }) }).propose(input, never)).rejects.toMatchObject({ code: "RATE_LIMIT", retryAfterMs: 3_600_000 });
   });
   it("times out", async () => {
     const hang: A.FetchLike = (_u, i) => new Promise((_ok, no) => i.signal!.addEventListener("abort", () => no(new Error("abort"))));

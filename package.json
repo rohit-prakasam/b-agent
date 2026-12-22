@@ -1,6 +1,6 @@
 {
   "name": "@b-agent/core",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Shared agent core: policy, approvals, journal, page reader, injection defense and model adapters.",
   "private": true,
   "type": "module",
@@ -24,8 +24,10 @@
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "npm run clean && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:live": "vitest run test/browser.test.ts -t \"live model\"",
     "portal": "node demo-portal/serve.mjs",
     "check": "npm run typecheck && npm test && npm run build"
   },

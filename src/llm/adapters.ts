@@ -3,7 +3,7 @@ import type { PlannerInput } from "../core/planner-input.js";
 import { checkUrl } from "../core/url.js";
 import { SYSTEM_PROMPT, userPrompt } from "./prompt.js";
 
-export type ProviderId = "anthropic" | "openai" | "gemini" | "compatible";
+export type ProviderId = "anthropic" | "openai" | "gemini" | "groq" | "compatible";
 
 export interface ModelConfig {
   readonly provider: ProviderId;
@@ -15,7 +15,7 @@ export interface ModelConfig {
 
 export type ModelErrorCode = "AUTH" | "RATE_LIMIT" | "NETWORK" | "TIMEOUT" | "REFUSED" | "TRUNCATED" | "BAD_OUTPUT" | "REJECTED" | "UNAVAILABLE";
 export class ModelError extends Error {
-  constructor(readonly code: ModelErrorCode, readonly status?: number) { super(`Model error: ${code}`); }
+  constructor(readonly code: ModelErrorCode, readonly status?: number, readonly retryAfterMs?: number) { super(`Model error: ${code}`); }
 }
 
 export interface ModelReply { readonly output: unknown; readonly tokens: number }
@@ -27,10 +27,11 @@ export interface Planner {
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 export const DEFAULT_MODELS: Readonly<Record<ProviderId, string>> = {
-  anthropic: "claude-opus-5-6", openai: "", gemini: "", compatible: "",
+  anthropic: "claude-opus-5-6", openai: "", gemini: "", groq: "openai/gpt-oss-120b", compatible: "",
 };
 const HOSTS = {
   anthropic: "https://api.anthropic.com", openai: "https://api.openai.com", gemini: "https://generativelanguage.googleapis.com",
+  groq: "https://api.groq.com/openai/v1",
 } as const;
 
 const LOOPBACK = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
@@ -106,7 +107,7 @@ function shape(c: ModelConfig, system: string, user: string, structured: boolean
     headers: c.apiKey ? { authorization: `Bearer ${c.apiKey}` } : {},
     body: {
       model: c.model, messages: [{ role: "system", content: system }, { role: "user", content: user }],
-      ...(structured && c.provider === "openai" ? { response_format: { type: "json_schema", json_schema: { name: "proposal", strict: true, schema: PROPOSAL_JSON_SCHEMA } } } : {}),
+      ...(structured && (c.provider === "openai" || (c.provider === "groq" && c.model.startsWith("openai/gpt-oss-"))) ? { response_format: { type: "json_schema", json_schema: { name: "proposal", strict: true, schema: PROPOSAL_JSON_SCHEMA } } } : {}),
     },
     read(j) {
       const choice = rec(arr(j["choices"])[0]);
@@ -137,7 +138,10 @@ async function call(c: ModelConfig, system: string, user: string, structured: bo
     if (!res.ok) {
       // The body can repeat the request, so it is neither read nor logged.
       if (res.status === 401 || res.status === 403) throw new ModelError("AUTH", res.status);
-      if (res.status === 429) throw new ModelError("RATE_LIMIT", res.status);
+      if (res.status === 429) {
+        const s = Number(res.headers?.get("retry-after") || NaN);
+        throw new ModelError("RATE_LIMIT", 429, Number.isFinite(s) ? s * 1000 : undefined);
+      }
       throw new ModelError(res.status >= 500 ? "UNAVAILABLE" : "REJECTED", res.status);
     }
     const json: unknown = await res.json().catch((e: unknown) => { if (ctl.signal.aborted) throw e; throw new ModelError("BAD_OUTPUT"); });
@@ -152,13 +156,28 @@ async function call(c: ModelConfig, system: string, user: string, structured: bo
   }
 }
 
-export function createPlanner(c: ModelConfig, opt: { fetch?: FetchLike; timeoutMs?: number } = {}): Planner {
+const pause = (ms: number, signal: AbortSignal): Promise<void> => new Promise((ok, no) => {
+  const stop = (): void => { clearTimeout(t); no(new Error("aborted")); };
+  const t = setTimeout(() => { signal.removeEventListener("abort", stop); ok(); }, ms);
+  if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+});
+
+export function createPlanner(c: ModelConfig, opt: { fetch?: FetchLike; timeoutMs?: number; waitMs?: number } = {}): Planner {
   const doFetch: FetchLike = opt.fetch ?? ((u, i) => fetch(u, i));
   return {
     name: `${c.provider}/${c.model}`,
     async propose(input, signal) {
-      const r = await call(c, SYSTEM_PROMPT, userPrompt(input), true, doFetch, signal, opt.timeoutMs ?? 60_000);
-      return { output: parseJsonObject(r.text), tokens: r.tokens };
+      for (let tries = 0; ; tries++) {
+        try {
+          const r = await call(c, SYSTEM_PROMPT, userPrompt(input), true, doFetch, signal, opt.timeoutMs ?? 60_000);
+          return { output: parseJsonObject(r.text), tokens: r.tokens };
+        } catch (e) {
+          // A proposal has no effect, so asking again after a short limit is safe. A long limit is reported.
+          const ms = e instanceof ModelError && e.code === "RATE_LIMIT" ? e.retryAfterMs ?? opt.waitMs ?? 15_000 : Infinity;
+          if (ms > 65_000 || tries >= 3) throw e;
+          await pause(ms + 250, signal);
+        }
+      }
     },
   };
 }
