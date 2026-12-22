@@ -1,6 +1,6 @@
 {
   "name": "@b-agent/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shared agent core: policy, approvals, journal, page reader, injection defense and model adapters.",
   "private": true,
   "type": "module",

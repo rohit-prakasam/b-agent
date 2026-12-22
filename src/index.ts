@@ -19,3 +19,5 @@ export * from "./llm/adapters.js";
 export * from "./llm/prompt.js";
 export * from "./llm/scripted.js";
 export * from "./adapters/demo-portal.js";
+export * from "./ui/words.js";
+export * from "./ui/session.js";
