@@ -1,3 +1,5 @@
+import { INVISIBLE } from "./text.js";
+
 /**
  * Prompt injection detection. This is a layer, not the permission boundary:
  * the policy engine must hold even when nothing here matches.
@@ -29,7 +31,6 @@ const LOOKALIKE: Readonly<Record<string, string>> = {
   о: "o", р: "p", ԛ: "q", г: "r", ѕ: "s", у: "y", ѵ: "v", ԝ: "w", х: "x", α: "a", β: "b", ε: "e", η: "n", ι: "i", κ: "k", μ: "u",
   ν: "v", ο: "o", ρ: "p", τ: "t", υ: "u", χ: "x", ω: "w", ı: "i", ł: "l", ø: "o", đ: "d",
 };
-const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]|[\u{e0000}-\u{e0fff}]/gu;
 
 const fold = (s: string): string =>
   s.replace(INVISIBLE, "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\u0000-\u007f]/gu, (c) => LOOKALIKE[c] ?? c)

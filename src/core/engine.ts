@@ -81,7 +81,7 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.2.1", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.2.2", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 

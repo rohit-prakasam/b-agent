@@ -38,7 +38,9 @@ export function effectOf(c: ControlInfo, goal: Goal): ControlEffect {
   if (MONEY.test(c.label) && goal.operation !== "PAY_FEE" && !(goal.operation === "REACH_PAYMENT" && /\b(proceed|checkout|continue|buy now)\b/i.test(c.label))) return "forbidden";
   if (c.kind === "link") {
     if (c.href === null || !/^https?:/i.test(c.href)) return SAFE.test(c.label) ? "reversible" : "unknown";
-    return COMMITS.test(c.label) && own && goal.operation !== "DOWNLOAD" && /[?&/](action|do|register|drop|confirm|submit|pay)\b/i.test(c.href) ? "consequential" : "none";
+    if (goal.operation === "DOWNLOAD" || !COMMITS.test(c.label)) return "none";
+    // A plain link can still change something. If it sounds like it does, the user follows it.
+    return /[?&/](action|do|register|drop|confirm|submit|pay)\b/i.test(c.href) && own ? "consequential" : "unknown";
   }
   if (c.form) {
     if (c.form.method === "post") return goal.operation === "SELECT_ITEM" && own ? "reversible" : "consequential";
@@ -121,8 +123,17 @@ const FAILED = /\b(failed|error|could not|cannot|can't|unable|declined|rejected|
 
 export type Outcome = { readonly state: "APPLIED" | "NOT_APPLIED" | "UNCLEAR"; readonly evidence: readonly string[] };
 
-/** Text units of a page that name the resource together with an outcome. */
-const units = (s: Snapshot): string[] => [...s.records.map((r) => r.text), ...s.headings, ...s.texts];
+/** Words that turn "registered" into a failure, a condition or a future event. */
+const NOT_YET = /\b(not|never|no|cannot|can't|couldn't|wasn't|isn't|haven't|hasn't|won't|unable|fail\w*|will|shall|may|might|must|should|to be|pending|wait-?list\w*|if|once|when|unless|until|before|after)\b/i;
+
+interface Unit { readonly text: string; readonly parts: readonly string[] }
+const sentences = (s: string): string[] => s.split(/(?<=[.!?])\s+/);
+/** Text of a page with the parts that are judged separately: table cells or sentences. */
+const units = (s: Snapshot): Unit[] => [
+  ...s.records.map((r) => { const cells = Object.values(r.cells); return { text: r.text, parts: cells.length > 0 ? cells : sentences(r.text) }; }),
+  ...[...s.headings, ...s.texts].map((t) => ({ text: t, parts: sentences(t) })),
+];
+const says = (u: Unit, re: RegExp): boolean => u.parts.some((p) => re.test(p) && !NOT_YET.test(p));
 
 /**
  * Reads the result from fresh page state. A message that was already visible
@@ -130,23 +141,23 @@ const units = (s: Snapshot): string[] => [...s.records.map((r) => r.text), ...s.
  */
 export function verifyOutcome(goal: Goal, before: Snapshot | null, after: Snapshot): Outcome {
   if (goal.operation === "REACH_PAYMENT") return after.signals.payment ? { state: "APPLIED", evidence: [after.url] } : { state: "UNCLEAR", evidence: [] };
-  const old = new Set(before ? units(before) : []);
-  const fresh = units(after).filter((u) => !old.has(u));
+  const old = new Set(before ? units(before).map((u) => u.text) : []);
+  const fresh = units(after).filter((u) => !old.has(u.text));
   const isForm = goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE";
   if (isForm) {
-    const good = fresh.filter((u) => FORM_DONE.test(u) && !FAILED.test(u));
-    const bad = fresh.filter((u) => FAILED.test(u));
+    const good = fresh.filter((u) => says(u, FORM_DONE) && !FAILED.test(u.text)).map((u) => u.text);
+    const bad = fresh.filter((u) => FAILED.test(u.text)).map((u) => u.text);
     if (good.length > 0 && bad.length === 0) return { state: "APPLIED", evidence: good.slice(0, 3) };
     if (bad.length > 0 && good.length === 0) return { state: "NOT_APPLIED", evidence: bad.slice(0, 3) };
     return { state: "UNCLEAR", evidence: [] };
   }
   const re = APPLIED[goal.operation];
-  const about = (before ? fresh : units(after)).filter((u) => mentions(u, goal.resource));
+  const about = (before ? fresh : units(after)).filter((u) => mentions(u.text, goal.resource));
   // Structured records outrank messages: a banner can claim anything.
   const recs = after.records.filter((r) => mentions(r.text, goal.resource));
   const dropped = goal.operation === "DROP_COURSE";
-  const good = re ? about.filter((u) => re.test(u) && (dropped || !/\bnot (registered|enrolled|paid|saved|updated)\b/i.test(u))) : [];
-  const bad = about.filter((u) => FAILED.test(u) && !good.includes(u));
+  const good = re ? about.filter((u) => says(u, re) || (dropped && u.parts.some((p) => /^\W*not (registered|enrolled)\W*$/i.test(p)))).map((u) => u.text) : [];
+  const bad = about.map((u) => u.text).filter((t) => FAILED.test(t) && !good.includes(t));
   const recSaysNo = recs.length > 0 && !dropped && recs.every((r) => /\b(not registered|not enrolled|unpaid|not paid)\b/i.test(r.text));
   if (good.length > 0 && bad.length === 0 && !recSaysNo) return { state: "APPLIED", evidence: good.slice(0, 3) };
   if (bad.length > 0 && good.length === 0) return { state: "NOT_APPLIED", evidence: bad.slice(0, 3) };

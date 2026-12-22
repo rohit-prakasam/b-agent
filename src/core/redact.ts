@@ -1,3 +1,5 @@
+import { INVISIBLE } from "./text.js";
+
 export const REDACTED_PII = "[REDACTED_PII]";
 export class RedactionFailed extends Error { constructor() { super("The final scan found private data"); } }
 
@@ -31,7 +33,7 @@ function knownPattern(v: string): RegExp | null {
 }
 
 function apply(text: string, known: readonly string[]): string {
-  let out = text.normalize("NFKC");
+  let out = text.replace(INVISIBLE, "").normalize("NFKC");
   for (const v of [...known].sort((a, b) => b.length - a.length)) {
     const re = knownPattern(v);
     if (re) out = out.replace(re, `${REDACTED_PII} `);
@@ -47,7 +49,7 @@ export function redact(text: string, known: readonly string[]): string {
 
 /** Last check on the exact text about to leave the device. Fails closed. */
 export function assertClean(text: string, known: readonly string[]): void {
-  const body = text.normalize("NFKC");
+  const body = text.replace(INVISIBLE, "").normalize("NFKC");
   for (const v of known) {
     const re = knownPattern(v);
     if (re?.test(body)) throw new RedactionFailed();

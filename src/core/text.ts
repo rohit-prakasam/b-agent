@@ -1,3 +1,6 @@
+/** Characters that change a string without changing what a person sees. */
+export const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]|[\u{e0000}-\u{e0fff}]/gu;
+
 /** Uppercase alphanumeric tokens. "cs-401" and "CS 401" both contain the joined code CS401. */
 export function tokens(s: string): string[] {
   return s.normalize("NFKC").toUpperCase().match(/[\p{L}\p{N}]+/gu) ?? [];
