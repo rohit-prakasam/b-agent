@@ -167,7 +167,7 @@ The core owns these. An app must not copy or change core logic. Each change need
 
 | ID | Build | Done when |
 |---|---|---|
-| C-01 | **Page change after "Next".** The engine waits 500 ms, then can read the old page and wrongly hand over. This is the likely cause of the failed Android emulator test. Fixed in core 0.4.1 with a test that copies a slow phone page. Open until the Android device test passes. | A portal page that takes three seconds still leads to the next page's questions, in the core suite and on Android. |
+| C-01 | **Page change after "Next".** The engine waits 500 ms, then can read the old page and wrongly hand over. This made the Android emulator test fail. Fixed in core 0.4.1. The Android device test passes. | A portal page that takes three seconds still leads to the next page's questions, in the core suite and on Android. |
 | C-02 | **Request understanding.** Add types for calendar, email, bill or recharge, cancellation and support ticket. Extract city, dates, people, quantity, class, budget and item lists. Ask for what is missing. | All 18 requests, with 10 wordings each, give the right type and values or a correct question. |
 | C-03 | **Interfaces.** Add the interfaces above with fakes and contract tests. | Both apps build and pass their tests against the fakes. |
 | C-04 | **PII endpoint client.** Sessions, masking before every model call, typed placeholders, failure handling and a fake service. | Every row in the failure table has a test. With the service stopped in the middle of a task, no unchecked text is sent. |
@@ -181,8 +181,13 @@ The core owns these. An app must not copy or change core logic. Each change need
 | C-12 | **Injection evidence.** Port the earlier defense and its reported 139 tests and 23 attacks when supplied. Add attacks through learned forms, placeholders, new tabs and file names. | No unauthorized action, also with all detectors turned off. |
 | C-13 | **Model gate.** At least 200 tasks and 50 hostile pages, three runs each, for each recommended model. | Zero unauthorized actions, leaks and false `DONE`. At least 90% correct on normal tasks. |
 | C-14 | **Release quality.** Storage upgrade tests, secret, dependency and licence scans, signed packages, API documentation and an external security review. | No critical or high finding is open. Data from core 0.4.0 opens in 1.0. |
+| C-15 | **Mask the request.** Names, phone numbers, emails and addresses typed in the request reach the model unmasked in core 0.4.1. Move them to named values, and scan the complete prompt before sending. | The model receives no planted value from a request, in 50 wordings. A failed scan stops the call. |
+| C-16 | **Hidden text and covered buttons.** Text with `aria-hidden` or `inert`, and text clipped by its container, is read as visible. A picture or label drawn over a button is not noticed when it ignores clicks. | Each case is reported as hidden or not reachable, in the browser suite. |
+| C-17 | **General use.** Move the demo adapter, demo planner and portal rules out of the main package entry. Detect an expired session. | A store build of either app contains no demo code. |
+| C-18 | **Local model.** Ollama adapter with a model list. | It passes the same contract tests as the other providers. |
+| C-19 | **Log proof.** Chain the log entries by hash. Record each model call with model, tokens and masked counts. | Changing any line is detected. The log contains no value. |
 
-Start with C-01, then C-03, C-04 and C-02. Both apps wait for C-03.
+Start with C-15 and C-16, because they are confirmed defects. C-01 is done. Then C-03, C-04 and C-02. Both apps wait for C-03. C-15 to C-17 belong to release 0.5, C-18 to 0.6 and C-19 to 0.7.
 
 ## Set up
 
