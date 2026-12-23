@@ -38,3 +38,5 @@ After a verified task, the core saves a catalog entry for that site and task typ
 - **Privacy.** The catalog holds field names, never values. Values stay in the app's encrypted storage. The model sees names such as `profile.fullName`.
 
 `toJsonl(run, events)` returns the action log with one JSON object per line. Filled values are always `null`.
+
+The production plan and open work are in [PLAN.md](PLAN.md).
