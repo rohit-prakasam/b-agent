@@ -160,7 +160,7 @@ The core owns these. An app must not copy or change core logic. Each change need
 
 | ID | Build | Done when |
 |---|---|---|
-| C-01 | **Page change after "Next".** The engine waits 500 ms, then can read the old page and wrongly hand over. This is the likely cause of the failed Android emulator test. Wait for the page itself to change. | A portal page that takes three seconds still leads to the next page's questions, in the core suite and on Android. |
+| C-01 | **Page change after "Next".** The engine waits 500 ms, then can read the old page and wrongly hand over. This is the likely cause of the failed Android emulator test. Fixed in core 0.4.1 with a test that copies a slow phone page. Open until the Android device test passes. | A portal page that takes three seconds still leads to the next page's questions, in the core suite and on Android. |
 | C-02 | **Request understanding.** Add types for calendar, email, bill or recharge, cancellation and support ticket. Extract city, dates, people, quantity, class, budget and item lists. Ask for what is missing. | All 18 requests, with 10 wordings each, give the right type and values or a correct question. |
 | C-03 | **Interfaces.** Add the interfaces above with fakes and contract tests. | Both apps build and pass their tests against the fakes. |
 | C-04 | **PII endpoint client.** Sessions, masking before every model call, typed placeholders, failure handling and a fake service. | Every row in the failure table has a test. With the service stopped in the middle of a task, no unchecked text is sent. |

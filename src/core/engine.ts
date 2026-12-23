@@ -16,6 +16,9 @@ import type { ControlInfo, Goal, PrivacyMode, ProfileName, Proposal, Snapshot, S
 import { checkUrl } from "./url.js";
 
 /** Page access supplied by each app. Every method may reject if the page is gone. */
+/** Longest wait for the next page of a form. */
+const PAGE_WAIT_MS = 10_000;
+
 export interface Driver {
   readonly requestInspectable: boolean;
   observe(): Promise<Snapshot>;
@@ -95,7 +98,7 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.4.0", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.4.1", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 
@@ -334,7 +337,7 @@ export class Engine {
             this.trace.did(next, "next", "agent", known);
             await journal.log(run.runId, "click", { target: "next", reason: "SAME_AS_LEARNED" });
             const r = await driver.perform(snap.viewId, next.ref, "click", null);
-            if (r === "done") { entered = true; await this.changed(run, snap.viewId, signal); } else passed.delete(pageKey);
+            if (r === "done") { entered = true; await this.changed(run, snap, signal); } else passed.delete(pageKey);
             if (r === "stale" && ++refreshes > this.limits.refreshesPerStep) throw new Stopped("PAGE_KEEPS_CHANGING");
             if (r === "blocked" || r === "no_effect") this.confirmed.delete(first.goalId);
             continue;
@@ -437,7 +440,8 @@ export class Engine {
             if (isNext(control)) passed.add(pageKey);
             this.trace.did(control, proposal.step === "act" ? "final" : isNext(control) ? "next" : "open", "agent", known);
           }
-          await this.sleep(isField ? 50 : 500, signal);
+          if (!isField && proposal.step !== "act" && isNext(control)) await this.changed(run, snap, signal);
+          else await this.sleep(isField ? 50 : 500, signal);
           if (proposal.step === "act") run = await this.verifyLight(run, goal, snap, signal);
           break;
         }
@@ -459,12 +463,17 @@ export class Engine {
     return Object.hasOwn(from, name) ? from[name] || null : null;
   }
 
-  /** Waits briefly for the page to move on after a press. */
-  private async changed(run: RunRecord, viewId: string, signal: AbortSignal): Promise<void> {
-    for (let i = 0; i < 12; i++) {
+  /**
+   * Waits for the next page after a press. A new view of the same page, such as
+   * a "Saving" message, does not count: the old page would look like a refusal.
+   */
+  private async changed(run: RunRecord, before: Snapshot, signal: AbortSignal): Promise<void> {
+    const page = (s: Snapshot): string => JSON.stringify([s.url, s.headings, s.controls.map((c) => [c.kind, c.name, c.label])]);
+    const until = this.now() + PAGE_WAIT_MS;
+    while (this.now() < until) {
       await this.sleep(300, signal);
       const s = await this.observe(run).catch((e: unknown) => { if (e instanceof Stopped) throw e; return null; });
-      if (s && s.viewId !== viewId) return;
+      if (s && page(s) !== page(before)) return;
     }
   }
 
@@ -520,7 +529,7 @@ export class Engine {
       if (r === "cancel") return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: "USER_REFUSED", evidence: [] });
       if (!quarantined) this.trace.did(c, isNext(c) ? "next" : "open", "user", this.known(run));
       await journal.log(run.runId, "click", { target: c.kind, by: "user" });
-      await this.changed(run, snap.viewId, signal);
+      await this.changed(run, snap, signal);
       return run;
     }
     if (!quarantined) this.trace.did(c, "final", userPress ? "user" : "agent", this.known(run));

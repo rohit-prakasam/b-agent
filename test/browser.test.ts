@@ -26,15 +26,18 @@ const sortKeys = <T>(v: T): T => (Array.isArray(v) ? v.map(sortKeys) : v && type
 
 class PlaywrightDriver implements A.Driver {
   requestInspectable = false;
+  private old: { at: number; snap: A.Snapshot } | null = null;
+  /** `lag`: how long the old page keeps answering after a click, as in a slow WebView. */
+  constructor(private readonly lag = 0) {}
   private async ready() { await page.waitForLoadState("domcontentloaded"); await page.evaluate(script); }
-  async observe() { await this.ready(); return sortKeys(await page.evaluate(() => globalThis.__r.snapshot())); }
-  async perform(v: string, r: string, a: "click" | "fill", x: string | null) { await this.ready(); return page.evaluate(([v, r, a, x]) => globalThis.__r.perform(v!, r!, a as "click", x!), [v, r, a, x] as const); }
+  async observe() { if (this.old && Date.now() < this.old.at) return this.old.snap; await this.ready(); return sortKeys(await page.evaluate(() => globalThis.__r.snapshot())); }
+  async perform(v: string, r: string, a: "click" | "fill", x: string | null) { await this.ready(); if (this.lag > 0 && a === "click") { const snap = await this.observe(); this.old = { at: Date.now() + this.lag, snap }; } return page.evaluate(([v, r, a, x]) => globalThis.__r.perform(v!, r!, a as "click", x!), [v, r, a, x] as const); }
   async armPress(v: string, r: string) { await this.ready(); return page.evaluate(([v, r]) => globalThis.__r.armPress(v!, r!), [v, r] as const); }
   async pressState() { return page.evaluate(() => globalThis.__r?.pressState() ?? ("none" as const)); }
   async disarm() { await page.evaluate(() => globalThis.__r?.disarm()); }
 }
 
-interface Opt { path?: string; adapters?: boolean; profile?: Record<string, string>; onPress?: "press" | "cancel" | "ignore"; approve?: boolean | (() => Promise<boolean>); release?: boolean; planner?: A.Planner; journal?: A.Journal; limits?: Partial<A.Limits>; details?: (r: A.DetailsRequest) => Record<string, string> | null; takeOver?: () => Promise<boolean>; id?: string }
+interface Opt { lag?: number; path?: string; adapters?: boolean; profile?: Record<string, string>; onPress?: "press" | "cancel" | "ignore"; approve?: boolean | (() => Promise<boolean>); release?: boolean; planner?: A.Planner; journal?: A.Journal; limits?: Partial<A.Limits>; details?: (r: A.DetailsRequest) => Record<string, string> | null; takeOver?: () => Promise<boolean>; id?: string }
 async function run(request: string, o: Opt = {}) {
   const id = o.id ?? "r";
   const calls: string[] = []; const notices: string[] = []; const sent: string[] = [];
@@ -60,7 +63,7 @@ async function run(request: string, o: Opt = {}) {
   const requests: A.DetailsRequest[] = [];
   const parsed = A.parseRequest(request);
   expect(parsed.questions).toEqual([]);
-  const engine = new A.Engine({ journal, driver: new PlaywrightDriver(), planner, user, profileValues: o.profile ?? {}, profile: "general", privacyMode: "strict", exemptOrigins: [portal.origin], adapters: o.adapters ? [A.demoPortalAdapter(portal.origin)] : [], limits: { settleMs: 2500, ...o.limits } });
+  const engine = new A.Engine({ journal, driver: new PlaywrightDriver(o.lag), planner, user, profileValues: o.profile ?? {}, profile: "general", privacyMode: "strict", exemptOrigins: [portal.origin], adapters: o.adapters ? [A.demoPortalAdapter(portal.origin)] : [], limits: { settleMs: 2500, ...o.limits } });
   await journal.saveRun(A.newRun({ runId: id, goals: parsed.goals, startUrl: page.url(), origins: [portal.origin], profile: "general", privacyMode: "strict", planner: planner.name, now: 1 }));
   const result = await engine.run(id, new AbortController().signal);
   return { requests, result, calls, notices, sent, journal, posts: portal.log.map((l) => `${l.path}:${Object.values(l.fields)}`), out: result.outcomes["g1"] };
@@ -190,6 +193,11 @@ describe("nine-page form", () => {
     const r = await run("fill the admission form", { path: "/admission/1", adapters: true, profile: PERSON, details: answer });
     expect(r.out?.status).toBe("DONE"); expect(r.calls).not.toContain("press"); expect(r.calls.filter((c) => c === "approve")).toHaveLength(1);
   }, 40_000);
+  it("waits for a slow page after Next instead of reading the old one", async () => {
+    const r = await run("fill the admission form", { path: "/admission/1", adapters: true, profile: PERSON, details: answer, lag: 1500 });
+    expect(r.calls.filter((c) => c.startsWith("take:"))).toEqual([]);
+    expect(r.out?.status).toBe("DONE"); expect(sentDraft()).toBe("123456789");
+  }, 50_000);
   it("returns to the user when a learned page has changed", async () => {
     const journal = new A.Journal(new A.MemoryBackend());
     await run("fill the admission form", { journal, id: "a", path: "/admission/1", profile: PERSON, details: answer });
