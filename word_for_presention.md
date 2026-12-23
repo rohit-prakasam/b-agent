@@ -2,7 +2,7 @@
 
 Technical document for the project PS-11. It covers all three parts: the shared core (`b-agent`), the browser extension (`extensions`) and the Android app (`m-agent`). It explains what is built, how it works, what the tests show, and where the project still fails.
 
-State of this document: 23 December 2026, core 0.4.5, Android app 0.1.4.
+State of this document: 23 December 2026, core 0.4.5, Android app 0.1.5.
 
 ## Contents
 
@@ -528,6 +528,7 @@ These are real faults from the work, with their causes.
 | The Start button was hidden behind the keyboard | The list did not move after the keyboard changed the height | The newest card stays visible (0.1.2) |
 | A Gemini task stopped after one minute on a phone | Gemini 4 thinks at a high level unless told otherwise, and the app did not ask again | Low thinking level, fixed answer format, one more try after a timeout (0.4.4) |
 | A question about a course ended with "not found" on the course's own page | Answers came only from table rows and list items, and the model left the page | The reader collects visible facts, and code answers from the item's own page without a model (0.4.5) |
+| A finished task looked unfinished on Android | The result card was below the visible part of the panel | The step list is hidden at the end and the result shows from its first line (app 0.1.5) |
 
 The two faults of version 0.1.2 above explain the unstable device test. The fix has its own unit tests. Several green device runs in a row are still needed as proof.
 
