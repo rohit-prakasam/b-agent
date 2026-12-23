@@ -125,6 +125,13 @@ The service design allows local connections only. Before Android uses it over a 
 | Its published languages are English, Spanish, Portuguese, German, French, Italian and Dutch. | Hindi, Tamil and other Indian languages are not covered. Pages in those languages stay in strict mode. | Core developer |
 | About 270 ms for 200 characters on a computer, as reported | Mask only text that will be sent. Reuse results for unchanged text during a task. | Core developer |
 
+## Test automation
+
+Playwright is the shared test tool for the core and the extension. The Android plan lists its phone tools. No product contains Playwright.
+
+- Rebuild the page structure of each scenario with fictional data. Run every request against these pages on each change.
+- Real sites are tested by hand with a tester watching, never from the pipeline. A blocked or CAPTCHA page ends the run.
+
 ## Interfaces
 
 The core owns these. An app must not copy or change core logic. Each change needs a contract test that both apps run.
