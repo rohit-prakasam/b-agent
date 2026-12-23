@@ -39,4 +39,4 @@ After a verified task, the core saves a catalog entry for that site and task typ
 
 `toJsonl(run, events)` returns the action log with one JSON object per line. Filled values are always `null`.
 
-The production plan and open work are in [PLAN.md](PLAN.md).
+The production plan and open work are in [PLAN.md](PLAN.md). The full technical document for all three projects is [word_for_presention.md](word_for_presention.md).

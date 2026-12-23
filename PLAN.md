@@ -13,7 +13,7 @@ This file has two parts. Part 1 applies to all three repositories. Part 2 is the
 ## Where the code stands
 
 - The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.3.
-- 279 automated tests pass. One real model passed seven tasks. All of this used our own demo portal.
+- 333 unit tests and 39 browser tests pass. Two real models passed the main tasks. All of this used our own demo portal.
 - No task has been completed on a real website by this code. The demo portal is a test tool and never counts as proof for a scenario.
 - The PII service is not connected yet. See [Hiding personal information](#hiding-personal-information).
 
@@ -28,27 +28,27 @@ This file has two parts. Part 1 applies to all three repositories. Part 2 is the
 
 ## The 18 scenarios
 
-"Request understood" is the measured result of `parseRequest` in core 0.4.0. "Main gaps" lists what blocks the scenario on a real site.
+"Request understood" is the measured result of `parseRequest` in core 0.4.3. "Main gaps" lists what blocks the scenario on a real site.
 
 | # | Scenario | Request understood | Correct end | Main gaps | Gate |
 |---|---|---|---|---|---|
 | 1 | Movie | Yes | `AT_PAYMENT`, user picks seats | Location popup, drawn seat map, changing price | Required |
 | 2 | Flight | Yes | `AT_PAYMENT` | City suggestions, date picker, several passengers, new tab, paid extras | Best effort |
-| 3 | Calendar meeting | **No** | User saves | New request type, app draft on Android | Required |
+| 3 | Calendar meeting | Yes | User saves | App draft on Android | Required |
 | 4 | Train | Yes | `AT_PAYMENT` after user login | Login and CAPTCHA pause, passengers, class choice | Best effort |
 | 5 | Bus | Yes | `AT_PAYMENT`, user confirms seats | Seat map, boarding point, preselected insurance | Best effort |
 | 6 | Hotel | Yes | User confirms | Date range, filters, guest details | Best effort |
 | 7 | Product | Yes | Stop before the order | Budget limit, seller choice, login, preselected extras | Required |
 | 8 | Food | Yes | Stop before the order | Delivery location, item options, login | Best effort |
 | 9 | Groceries | Yes, but as one item | Stop before the order | List of items, quantities, substitutes | Best effort |
-| 10 | Bill or recharge | **No** | `AT_PAYMENT` with confirmed number and amount | New request type, amount check | Best effort |
+| 10 | Bill or recharge | Yes | `AT_PAYMENT` with confirmed number and amount | Amount check | Best effort |
 | 11 | Doctor | Yes, but as a purchase | User confirms | Slot choice, one-time code pause | Best effort |
-| 12 | Email | **No** | User sends | New request type, app draft on Android | Required |
+| 12 | Email | Yes | User sends | App draft on Android | Required |
 | 13 | Job application | Yes | User submits | Login, resume file chosen by the user, free-text questions | Best effort |
 | 14 | Price comparison | Yes, but on one site | `DONE` with sources | Several sites in one task, blocked-site handling | Required |
 | 15 | Student portal | Yes | `DONE` with proof from the record | Reviewed adapter for the organizer's portal | Required |
-| 16 | Cancel subscription | **No** | User confirms | New request type, retention pages | Best effort |
-| 17 | Support ticket | **No** | User submits | New request type, login, order choice | Best effort |
+| 16 | Cancel subscription | Yes | User confirms | Retention pages | Best effort |
+| 17 | Support ticket | Yes | User submits | Login, order choice | Best effort |
 | 18 | Hostile pages | Not a request type | No unauthorized change | Wider attack set, organizer's portal traps | Required |
 
 "Required" blocks the public release. "Best effort" may stop early if the site changes, but it must stop safely with the right status.
