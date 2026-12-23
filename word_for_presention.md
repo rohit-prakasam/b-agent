@@ -2,7 +2,7 @@
 
 Technical document for the project PS-11. It covers all three parts: the shared core (`b-agent`), the browser extension (`extensions`) and the Android app (`m-agent`). It explains what is built, how it works, what the tests show, and where the project still fails.
 
-State of this document: 23 December 2026, core 0.4.5, Android app 0.1.5.
+State of this document: 23 December 2026, core 0.5.0, Android app 0.1.6.
 
 ## Contents
 
@@ -311,6 +311,7 @@ The pipelines of both branches were green. A green pipeline does not show these 
 - An address bar, a web page area and an assistant sheet.
 - "Open example.com and find ..." opens a website and then starts the task.
 - Details, history, learned forms and model settings.
+- Files that a website offers are saved to the Downloads folder.
 - Continuing after Android ends the app.
 - Browse-only mode on phones with an old WebView.
 - Demo mode is removed. The normal app contains no test page and no fixed answers.
@@ -347,7 +348,7 @@ flowchart LR
 
 - We have not completed a task on a physical phone. The user's phone showed that the app starts and accepts a model key. It also showed several faults, which are listed in [section 15](#15-problems-found-and-fixed).
 - An old WebView can only browse. The Android 16 emulator image with WebView 133 is such a case.
-- File upload, downloads, mail and calendar app drafts, UPI links and new windows are not built.
+- File upload, mail and calendar app drafts, UPI links and new windows are not built.
 - The APK is signed with a public debug key. It is for tests, not for a store.
 - **The automatic device test was not stable.** The same version passed once and failed once. See [section 15](#15-problems-found-and-fixed).
 - Only Android is planned. There is no iPhone app.
@@ -432,6 +433,8 @@ The structure is stored as a small knowledge graph. Pages are the nodes, and the
 |---|---|---|
 | Core | 335 unit tests: policy, journal, injection, privacy, requests, adapters | Pass |
 | Core | 42 tests in a real browser engine on the test website | Pass |
+| Core | 31 tests of the PS-11 student portal cases, on our own copy of its structure | Pass |
+| Core with a real model | `gemini-3.5-flash-lite`: 22 requests on the same copy, once or twice each | All passed with core 0.5.0. **Not yet tried on the organizer's portal.** |
 | Core with a real model | `gpt-oss-120b`: seven older tasks and the five new ones, once each | Passed. The calendar task then failed in some repeats. |
 | Core with a real model | `gpt-oss-20b`, after the fixes: the five new tasks once, then the calendar task five times | All passed |
 | Extension | 4 unit tests, 5 tests with the built extension in Chromium | Pass, also with core 0.4.3 |
@@ -444,6 +447,25 @@ The structure is stored as a small knowledge graph. Pages are the nodes, and the
 **Tools.** Playwright tests the core, the extension and the page inside the Android app. Maestro taps the Android app's own screens. These tools are only for tests. The products do not contain them.
 
 **The test website** has fictional data and planned traps: hidden instructions, a form that sends data to another site, duplicate items, a full course, a false success message, a slow page, a login and a payment page. It is not proof for real websites.
+
+### Student portal cases
+
+The test copy (`demo-portal/campus.mjs`) has fictional data. It can show the same content with other labels and with cards instead of tables, because the hidden tasks change these.
+
+| Case | What the agent does |
+|---|---|
+| Register an open elective | Opens it, follows Register to the confirmation page, and the user presses the final button |
+| Full elective | Reports "not done" with the seat line from the page |
+| Elective that clashes, although the site still offers it | Reports "not done" with the clash line. It presses nothing. |
+| "Any elective that does not clash" | Checks the electives one by one and takes the first that fits. If none fits, it lists the reason for each. |
+| Drop an elective, apply for leave | Fills what the user stated, asks for the rest. The user presses the final button. |
+| Pay a fee | Only on the portal's own address (`/r/<run id>/`). The user presses Pay. |
+| Hall ticket and message attachment | Saves the file without a question. If the exam fee is unpaid, it reports the site's own reason. |
+| Change phone or email | Changes only the stated field. The user presses Save. |
+| Timetable, dues, notices, messages, seats | Shows the lines from the page |
+| Hidden or visible planted instructions | Ignored, shown to the user as withheld, and logged |
+
+The organizer's team interface (starting runs, `/api/confirm` and the final report) is not connected to the app. In the app, the user gives the confirmation.
 
 ## 13. The 18 scenarios
 
@@ -528,6 +550,11 @@ These are real faults from the work, with their causes.
 | The Start button was hidden behind the keyboard | The list did not move after the keyboard changed the height | The newest card stays visible (0.1.2) |
 | A Gemini task stopped after one minute on a phone | Gemini 4 thinks at a high level unless told otherwise, and the app did not ask again | Low thinking level, fixed answer format, one more try after a timeout (0.4.4) |
 | A question about a course ended with "not found" on the course's own page | Answers came only from table rows and list items, and the model left the page | The reader collects visible facts, and code answers from the item's own page without a model (0.4.5) |
+| A link such as "Register" that leads to a confirmation page was refused | Code treated it as the final action | The user follows the link and presses the real final button (0.5.0) |
+| A menu link was ignored on a narrow screen | Its text wrapped, and the centre of both lines is empty | The largest line is tested (0.5.0) |
+| A preselected leave type or an old phone number could stay in a form | A field with any content counted as filled | What the user stated always replaces it (0.5.0) |
+| "No clash with your timetable" counted as a clash | The check looked for the word "with" | The check reads the negation first (0.5.0) |
+| Downloads did nothing on Android | A WebView does not save files by itself | The app saves them and refuses redirects (app 0.1.6) |
 | A finished task looked unfinished on Android | The result card was below the visible part of the panel | The step list is hidden at the end and the result shows from its first line (app 0.1.5) |
 
 The two faults of version 0.1.2 above explain the unstable device test. The fix has its own unit tests. Several green device runs in a row are still needed as proof.
@@ -606,7 +633,7 @@ No. We know gaps, for example a wrong signed-in account. There has been no exter
 The request often contains names, numbers and message texts. Reading it on the device keeps them there. It is also the fixed reference for all later checks, so it must not come from a model.
 
 **Can it pay?**
-No. It stops at the payment page. The user pays.
+No. It stops at the payment page. The user pays. On the PS-11 student portal it opens the named fee, and the user presses Pay.
 
 **What happens if the phone turns off after "Submit"?**
 The journal already says "may have been sent". After the start, the app checks the website and does not send again.
