@@ -162,6 +162,8 @@ export interface Snapshot {
   readonly texts: readonly string[];
   /** Text present in the page but not visible to a person. Scanned, never sent. */
   readonly hiddenTexts: readonly string[];
+  /** The main content as a person reads it, one line for each fact. Used for answers on this device, never sent. */
+  readonly lines?: readonly string[];
   readonly signals: PageSignals;
   readonly unsupported: readonly string[];
 }

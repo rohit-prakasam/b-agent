@@ -1,3 +1,4 @@
+import { answerFromList, answerFromPage } from "./answer.js";
 import type { Planner } from "../llm/adapters.js";
 import { ModelError } from "../llm/adapters.js";
 import { PROMPT_VERSION } from "../llm/prompt.js";
@@ -98,7 +99,7 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.4.4", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.4.5", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 
@@ -309,6 +310,12 @@ export class Engine {
 
       const known = this.known(run);
       const first = open.find((g) => g.dependsOn.every((d) => run.outcomes[d])) ?? open[0] as Goal;
+      // On the item's own page the answer is already there. A model could only leave it.
+      const answer = first.operation === "READ" ? answerFromPage(snap, first.resource) : [];
+      if (answer.length > 0) {
+        run = await this.outcome(run, first.goalId, { status: "DONE", reason: "FOUND", evidence: answer });
+        continue;
+      }
       const fields = formFields(first, snap);
       const cat = this.catalogs.get(first.goalId) ?? null;
       const page = cat ? locate(cat, snap, fields) : null;
@@ -513,8 +520,10 @@ export class Engine {
     if (goal.operation === "READ") {
       const recs = snap.records.filter((r) => p.evidenceRefs.includes(r.ref));
       const about = recs.filter((r) => mentions(r.text, goal.resource) || goal.resource.split(/\s+/).filter((w) => w.length > 3).some((w) => mentions(r.text, w)));
-      return this.outcome(run, goal.goalId, about.length > 0
-        ? { status: "DONE", reason: "FOUND", evidence: about.slice(0, 5).map((r) => r.text) }
+      // The model may name the wrong lines, or none. The page is then searched for the item itself.
+      const found = about.length > 0 ? about.slice(0, 5).map((r) => r.text) : answerFromList(snap, goal.resource);
+      return this.outcome(run, goal.goalId, found.length > 0
+        ? { status: "DONE", reason: "FOUND", evidence: found }
         : { status: "NOT_DONE", reason: "NOT_FOUND", evidence: [] });
     }
     const v = verifyOutcome(goal, null, snap);

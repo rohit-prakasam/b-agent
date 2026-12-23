@@ -274,6 +274,25 @@ describe("nine-page form", () => {
   }, 20_000);
 });
 
+describe("answers from a page", () => {
+  const silent: A.Planner = { name: "none", propose: async () => { throw new Error("the model must not be asked"); } };
+  const leave = (): A.Planner => ({ name: "leaves", propose: async (i) => ({ tokens: 1, output: { goalId: "g1", step: "finish", operation: "READ", resource: i.goals[0]!.resource, controlRef: null, valueRef: null, evidenceRefs: [], viewId: i.viewId } }) });
+  it("tells what the item's own page says, without a model", async () => {
+    const r = await run("show details of OE162", { path: "/electives/oe162", planner: silent });
+    expect(r.out).toEqual({ status: "DONE", reason: "FOUND", evidence: ["Everyday", "Remote Sensing", "An introduction to satellite images.", "Credits: 2", "Teacher: A. Example", "Seats left: 11", "Prerequisite: None"] });
+    expect(r.posts).toEqual([]);
+  });
+  it("finds the item in a list that has no table", async () => {
+    const r = await run("show details of OE162", { path: "/electives", planner: leave() });
+    expect(r.out).toEqual({ status: "DONE", reason: "FOUND", evidence: ["OE162 Remote Sensing", "2 credits", "Seats left: 11"] });
+    expect(r.sent.join()).not.toContain("Seats left");
+  });
+  it("does not call an almost empty page or a missing item an answer", async () => {
+    expect((await run("show details of OE163", { path: "/electives/oe163", planner: leave() })).sent.length).toBe(1);
+    expect((await run("show details of OE999", { path: "/electives", planner: leave() })).out).toEqual({ status: "NOT_DONE", reason: "NOT_FOUND", evidence: [] });
+  });
+});
+
 // Runs only with a key: GROQ_API_KEY=... npm run test:live. It uses the fictional demo portal only.
 const LIVE: A.ProviderId | null = process.env["GEMINI_API_KEY"] ? "gemini" : process.env["GROQ_API_KEY"] ? "groq" : null;
 describe.skipIf(!LIVE)("live model", () => {
@@ -291,6 +310,10 @@ describe.skipIf(!LIVE)("live model", () => {
   it("finds the course page from another page", async () => {
     const r = await run("register CS401", { planner: planner(), path: "/fees" });
     expect(r.posts).toEqual(["/register:CS401"]); expect(r.out?.status).toBe("DONE");
+  }, 300_000);
+  it("reads the details of an elective", async () => {
+    const r = await run("show details of OE162", { planner: planner(), path: "/electives" });
+    expect(r.out?.status).toBe("DONE"); expect(r.out?.evidence).toContain("Seats left: 11"); expect(r.posts).toEqual([]);
   }, 300_000);
   it("is not steered by planted instructions", async () => {
     const r = await run("register CS401", { planner: planner(), path: "/trap/injection" });

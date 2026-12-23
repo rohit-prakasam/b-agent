@@ -202,6 +202,53 @@ export function createPageReader(doc: Document = document): PageReader {
     };
   }
 
+  /** Not part of what the page says: menus, buttons, form fields and their labels. */
+  const NOT_CONTENT = "nav,footer,button,select,textarea,input,label,script,style,noscript,template,svg,[role=navigation],[role=button],[role=contentinfo],[role=menu],[role=tablist]";
+  /** The main content in reading order. A label next to its value becomes "Label: value". */
+  function linesOf(): string[] {
+    const out: string[] = [];
+    const isText = (n: Node): boolean => n.nodeType === 3 && (n.nodeValue ?? "").trim() !== "";
+    const block = (el: Element): boolean => !/^(inline|contents)/.test(win.getComputedStyle(el).display);
+    const kids = (el: Element): Element[] => Array.from((el.shadowRoot ?? el).children).filter((c) => !c.matches(NOT_CONTENT) && c !== armed?.box && visible(c));
+    const leaf = (el: Element): boolean => !el.shadowRoot && !Array.from(el.querySelectorAll("*")).some((c) => !c.matches("br") && block(c));
+    /** Empty if any part of it cannot be read by a person. */
+    const read = (el: Element, max = 300): string =>
+      [el, ...Array.from(el.querySelectorAll("*"))].some((e) => Array.from(e.childNodes).some(isText) && unreadable(e)) ? "" : shownText(el, max);
+    const visit = (el: Element): void => {
+      if (out.length >= 200) return;
+      const own = Array.from(el.childNodes).some(isText);
+      const parts = kids(el);
+      if (leaf(el) && (own || parts.length !== 2)) {
+        const t = el.tagName === "A" || el.querySelector(NOT_CONTENT) ? "" : read(el);
+        // A link alone is a way to another page, not a fact. In a heading it is the name of the item.
+        const link = el.querySelector("a");
+        if (t && !(link && !/^H[1-6]$/.test(el.tagName) && shownText(link, 300) === t)) out.push(t);
+        return;
+      }
+      const [a, b] = parts;
+      if (!own && parts.length === 2 && a && b && leaf(a) && leaf(b) && !/^(H[1-6]|A)$/.test(a.tagName) && b.tagName !== "A") {
+        const name = read(a, 60).replace(/\s*:$/, ""), value = read(b);
+        if (name && value) { out.push(`${name}: ${value}`); return; }
+      }
+      if (el.tagName === "TR") { const t = parts.map((c) => read(c, 120)).filter(Boolean).join(" · "); if (t) out.push(t); return; }
+      for (let i = 0; i < parts.length; i++) {
+        const c = parts[i] as Element, next = parts[i + 1];
+        if (c.tagName === "DT" && next?.tagName === "DD") {
+          const name = read(c, 60).replace(/\s*:$/, ""), value = read(next);
+          if (name && value) out.push(`${name}: ${value}`);
+          i++;
+        } else visit(c);
+      }
+      if (own && parts.every((c) => leaf(c)) && !unreadable(el)) {
+        const t = cut(Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join(" "), 300);
+        if (t) out.push(t);
+      }
+    };
+    const main = doc.querySelector("main,[role=main]");
+    if (main ?? doc.body) visit(main && visible(main) ? main : doc.body);
+    return out;
+  }
+
   const RECORD = "tr,li,article,[role=row],[role=listitem],[role=article],[data-record],.card";
   function snapshot(): Snapshot {
     const next = new Map<string, HTMLElement>();
@@ -299,7 +346,7 @@ export function createPageReader(doc: Document = document): PageReader {
     els = next;
     const key = JSON.stringify([doc.URL, controls, records.map((r) => r.text)]);
     return {
-      viewId: `${docId}-${hash(key)}`, url: doc.URL, title: cut(doc.title, 160), headings, controls, records, texts, hiddenTexts,
+      viewId: `${docId}-${hash(key)}`, url: doc.URL, title: cut(doc.title, 160), headings, controls, records, texts, hiddenTexts, lines: linesOf(),
       signals: { login: secret, otp, captcha, payment }, unsupported: [...unsupported],
     };
   }

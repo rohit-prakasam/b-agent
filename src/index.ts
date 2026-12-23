@@ -5,6 +5,7 @@ export * from "./core/schema.js";
 export * from "./core/fingerprint.js";
 export * from "./core/url.js";
 export * from "./core/text.js";
+export * from "./core/answer.js";
 export * from "./core/injection.js";
 export * from "./core/redact.js";
 export * from "./core/request-privacy.js";
