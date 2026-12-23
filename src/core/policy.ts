@@ -33,7 +33,8 @@ export function decide(goals: ReadonlyMap<string, Goal>, proposal: Proposal, ctx
   if (facts.includes(null)) return result("REFRESH", "PREREQUISITE_UNKNOWN");
   if (ctx.releaseNeeded && !ctx.releaseGranted) return result("REQUEST_RELEASE", "RELEASE_REQUIRED");
   if (NEEDS_APPROVAL.has(goal.operation) || ctx.controlEffect === "consequential") {
-    const agentMayPress = ctx.requestInspectable || ctx.evidence === "L1";
+    // A saved wallet can charge as soon as "Recharge" is pressed, so only the user presses it.
+    const agentMayPress = (ctx.requestInspectable || ctx.evidence === "L1") && goal.operation !== "PAY_BILL";
     return agentMayPress && !ctx.pageQuarantined
       ? result("CONFIRM", "APPROVAL_REQUIRED")
       : result("HAND_OFF", "USER_PRESS_REQUIRED");

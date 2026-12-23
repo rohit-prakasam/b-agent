@@ -1,3 +1,4 @@
+import { everydayGoal, everydayOperation, takeFreeText } from "./everyday.js";
 import { takePrivate } from "./request-privacy.js";
 import type { Goal, Operation } from "./types.js";
 
@@ -13,7 +14,7 @@ export interface ParsedRequest {
 
 const SECRET = /\b(password|passcode|pwd|pass|otp|pin(?! ?code)|cvv)\b(\s*(?:is|[:=])\s*|\s+)(["']?)([^\s"',;]+)\3/gi;
 const CODE = /\b[A-Z]{2,5}[- ]?\d{3,4}[A-Z]?\b/gi;
-const CLAUSE = /\s*(?:;|\n|(?<!\b(?:dr|mr|mrs|ms|st|no))\.\s+|,?\s+(?:and then|then|and also|after that)\s+|,?\s+and\s+(?=(?:register|enrol|drop|withdraw|pay|submit|apply|download|check|show|read|find|add|buy|book|update|open)\b))\s*/i;
+const CLAUSE = /\s*(?:;|\n|(?<!\b(?:dr|mr|mrs|ms|st|no|rs))\.\s+|,?\s+(?:and then|then|and also|after that)\s+|,?\s+and\s+(?=(?:register|enrol|drop|withdraw|pay|submit|apply|download|check|show|read|find|add|buy|book|update|open|cancel|unsubscribe|send|schedule|raise|recharge)\b))\s*/i;
 
 const OPS: readonly (readonly [Operation, RegExp])[] = [
   ["DROP_COURSE", /\b(drop|withdraw from|unenrol+)\b/i],
@@ -58,14 +59,28 @@ function paramsOf(clause: string): { params: Record<string, string>; rest: strin
  * Turns the user's request into locked goals. This runs locally and never reads
  * page text. The user confirms the result before the run starts.
  */
-export function parseRequest(input: string): ParsedRequest {
+export function parseRequest(input: string, now: Date = new Date()): ParsedRequest {
   let secretsRemoved = 0;
   const text = input.replace(SECRET, (_m, name: string) => { secretsRemoved++; return `${name} [removed]`; }).trim();
   const goals: Goal[] = [];
   const questions: string[] = [];
-  const found = takePrivate(text);
+  const free = takeFreeText(text.replace(/\b([ap])\.\s?m\b\.?/gi, "$1m"));
+  const found = takePrivate(free.text);
+  const kept = new Set<string>();
+  let mails = 0;
   for (const clause of found.text.split(CLAUSE).map((s) => s.trim()).filter(Boolean)) {
     if (/^(log ?in|sign ?in)\b/i.test(clause) || /^\W*(password|username|user|otp)\b/i.test(clause)) continue;
+    const everyday = everydayOperation(clause);
+    if (everyday) {
+      const made = everydayGoal(everyday, clause, free, found.values, now);
+      if ("question" in made) { questions.push(made.question); continue; }
+      // Two emails in one request could each go to the other's address.
+      if ("to" in made.goal.params && ++mails > 1) { questions.push("Ask for one email at a time."); continue; }
+      Object.keys(made.goal.params).filter((k) => k !== "date" && k !== "time" && k !== "endTime" && k !== "amount").forEach((k) => kept.add(k));
+      goals.push({ goalId: `g${goals.length + 1}`, constraints: [], dependsOn: [], ...made.goal });
+      continue;
+    }
+    Object.keys(found.values).forEach((k) => kept.add(k));
     const op = OPS.find(([, re]) => re.test(clause))?.[0];
     if (!op) { questions.push(`What should happen with "${clause.slice(0, 80)}"?`); continue; }
     const codes = op === "REGISTER_COURSE" || op === "DROP_COURSE" ? [...new Set((clause.match(CODE) ?? []).map((c) => c.toUpperCase().replace(/[- ]/g, "")))] : [];
@@ -80,5 +95,5 @@ export function parseRequest(input: string): ParsedRequest {
     }
   }
   if (goals.length === 0 && questions.length === 0) questions.push("What should the agent do on this site?");
-  return { goals, text, secretsRemoved, questions, kept: Object.keys(found.values) };
+  return { goals, text, secretsRemoved, questions, kept: [...kept] };
 }

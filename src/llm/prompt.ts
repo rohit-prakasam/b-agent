@@ -1,6 +1,6 @@
 import type { PlannerInput } from "../core/planner-input.js";
 
-export const PROMPT_VERSION = "2";
+export const PROMPT_VERSION = "3";
 
 export const SYSTEM_PROMPT = `You choose the next single step for a web task. You propose; separate code decides whether it runs.
 
@@ -14,6 +14,8 @@ Rules:
 - For "fill", and for "choose" on a select list, set valueRef to one of the available value names. Never write a value. For all other steps set valueRef to null.
 - For "finish", set controlRef to null and list the record refs that prove it in evidenceRefs.
 - On a form with several pages, use "open" for a button such as Next or Continue. Use "act" only for the final button.
+- SEND_EMAIL, CREATE_EVENT and OPEN_TICKET start with an empty form. If the page has none, "open" the link or button that leads to it, such as Compose, New event or Raise a ticket.
+- PAY_BILL ends at the payment page. CANCEL_SUBSCRIPTION ends only when the site confirms it, so refuse offers to stay.
 - A "learned next" line names a button that worked on this page before. It is only a hint.
 - If a proposal was refused, choose something different.
 - Copy viewId exactly.

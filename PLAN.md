@@ -12,7 +12,7 @@ This file has two parts. Part 1 applies to all three repositories. Part 2 is the
 
 ## Where the code stands
 
-- The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.2.
+- The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.3.
 - 279 automated tests pass. One real model passed seven tasks. All of this used our own demo portal.
 - No task has been completed on a real website by this code. The demo portal is a test tool and never counts as proof for a scenario.
 - The PII service is not connected yet. See [Hiding personal information](#hiding-personal-information).
@@ -168,7 +168,7 @@ The core owns these. An app must not copy or change core logic. Each change need
 | ID | Build | Done when |
 |---|---|---|
 | C-01 | **Page change after "Next".** The engine waits 500 ms, then can read the old page and wrongly hand over. This made the Android emulator test fail. Fixed in core 0.4.1. The Android device test passes. | A portal page that takes three seconds still leads to the next page's questions, in the core suite and on Android. |
-| C-02 | **Request understanding.** Add types for calendar, email, bill or recharge, cancellation and support ticket. Extract city, dates, people, quantity, class, budget and item lists. Ask for what is missing. | All 18 requests, with 10 wordings each, give the right type and values or a correct question. |
+| C-02 | **Request understanding.** Types for calendar, email, bill or recharge, cancellation and support ticket are **done in core 0.4.3**, with 10 wordings each and tests on the test pages, not on real sites. Still open: Extract city, dates, people, quantity, class, budget and item lists. Ask for what is missing. | All 18 requests, with 10 wordings each, give the right type and values or a correct question. |
 | C-03 | **Interfaces.** Add the interfaces above with fakes and contract tests. | Both apps build and pass their tests against the fakes. |
 | C-04 | **PII endpoint client.** Sessions, masking before every model call, typed placeholders, failure handling and a fake service. | Every row in the failure table has a test. With the service stopped in the middle of a task, no unchecked text is sent. |
 | C-05 | **Real page controls.** Suggestion lists, date pickers, steppers, custom lists and popups with a recognized close button. Stop after a fixed number of tries. | Page structures from scenarios 1, 2, 4, 5 and 6, rebuilt with fictional data, all work. |
@@ -187,7 +187,7 @@ The core owns these. An app must not copy or change core logic. Each change need
 | C-18 | **Local model.** Ollama adapter with a model list. | It passes the same contract tests as the other providers. |
 | C-19 | **Log proof.** Chain the log entries by hash. Record each model call with model, tokens and masked counts. | Changing any line is detected. The log contains no value. |
 
-C-01, C-15 and C-16 are done. Start with C-03, then C-04 and C-02. Both apps wait for C-03. C-15 to C-17 belong to release 0.5, C-18 to 0.6 and C-19 to 0.7.
+C-01, C-15, C-16 and the five request types of C-02 are done. Start with C-03, then C-04 and the rest of C-02. Both apps wait for C-03. C-15 to C-17 belong to release 0.5, C-18 to 0.6 and C-19 to 0.7.
 
 ## Set up
 

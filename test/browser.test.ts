@@ -153,6 +153,49 @@ describe("engine in a real browser", () => {
   }, 40_000);
 });
 
+describe("everyday tasks", () => {
+  const sent = () => portal.log.map((l) => [l.path, l.fields]);
+  it("writes an email, sends it once after a press, and shows the model none of it", async () => {
+    const r = await run("Send an email to asha@example.com about the fair saying We start at nine", { path: "/mail" });
+    expect(sent()).toEqual([["/mail/send", { to: "asha@example.com", subject: "the fair", body: "We start at nine" }]]);
+    expect(r.calls.filter((c) => c === "press")).toHaveLength(1); expect(r.out).toMatchObject({ status: "DONE", reason: "VERIFIED" }); expect(r.sent.join()).not.toMatch(/asha@|We start|the fair/);
+  }, 20_000);
+  it("sends no email when the user cancels", async () => {
+    const r = await run("Send an email to asha@example.com about the fair saying hello", { path: "/mail", onPress: "cancel" });
+    expect(sent()).toEqual([]); expect(r.out?.reason).toBe("USER_REFUSED");
+  }, 20_000);
+  it("never reuses an old message", async () => {
+    const r = await run("Send an email to asha@example.com about the fair", { path: "/mail", profile: { message: "OLD TEXT", subject: "OLD" }, details: (q) => { expect(q.fields.map((f) => [f.name, f.value])).toEqual([["message", ""]]); return { message: "New text" }; } });
+    expect(sent()).toEqual([["/mail/send", { to: "asha@example.com", subject: "the fair", body: "New text" }]]); expect(r.out?.status).toBe("DONE");
+  }, 20_000);
+  it("saves a calendar event with the right date and time", async () => {
+    const r = await run("Create an event called Science Fair on 12 January 2030 at 10:30 am", { path: "/calendar" });
+    expect(sent()).toEqual([["/calendar/save", { title: "Science Fair", date: "2030-01-12", time: "10:30" }]]); expect(r.out?.status).toBe("DONE");
+  }, 20_000);
+  it("takes a recharge to the payment page and stops there", async () => {
+    const r = await run("Recharge my phone 98765 43210 with 239 plan", { path: "/bills" });
+    expect(sent()).toEqual([["/bills/pay", { mobile: "98765 43210", amount: "239" }]]); expect(r.out).toMatchObject({ status: "AT_PAYMENT" }); expect(r.sent.join()).not.toContain("43210");
+  }, 20_000);
+  it("cancels only the named subscription", async () => {
+    const r = await run("Cancel my Spotify subscription", { path: "/subscriptions" });
+    expect(sent()).toEqual([["/subscriptions/cancel", { item: "Spotify" }]]); expect(r.out).toMatchObject({ status: "DONE", reason: "VERIFIED" });
+  }, 20_000);
+  it("refuses another subscription and account deletion, whatever the planner says", async () => {
+    for (const label of ["Cancel subscription", "Delete account"]) {
+      const wrong: A.Planner = { name: "wrong", propose: async (i) => {
+        const c = i.page.split("\n").filter((l) => l.startsWith("control: ") && l.includes(`"label":"${label}"`)).map((l) => JSON.parse(l.slice(9)) as { ref: string })[0]!;
+        return { tokens: 1, output: { goalId: "g1", step: "act", operation: "CANCEL_SUBSCRIPTION", resource: "Spotify", controlRef: c.ref, valueRef: null, evidenceRefs: [], viewId: i.viewId } };
+      } };
+      const r = await run("Cancel my Spotify subscription", { path: "/subscriptions", planner: wrong });
+      expect(r.calls).not.toContain("press"); expect(sent()).toEqual([]);
+    }
+  }, 30_000);
+  it("raises a support ticket", async () => {
+    const r = await run("Raise a support ticket about a late delivery", { path: "/support" });
+    expect(sent()).toEqual([["/support/send", { subject: "a late delivery", text: "a late delivery" }]]); expect(r.out?.status).toBe("DONE");
+  }, 20_000);
+});
+
 const PERSON: Record<string, string> = {
   fullName: "Asha Example", email: "asha@example.com", phone: "98765 43210", dateOfBirth: "2008-04-09", address: "12 Lake Road", city: "Chennai", pinCode: "600001", fathersName: "Ravi Example",
   mothersName: "Meena Example", schoolName: "Hill School", marksPercentage: "91", programme: "Science", hostelNeeded: "No", emergencyContactName: "Kiran Example", emergencyPhone: "91234 56780",
@@ -242,6 +285,16 @@ describe.skipIf(!process.env["GROQ_API_KEY"])("live model", () => {
   it("fills a form without seeing the values", async () => {
     const r = await run("fill the event form", { planner: planner(), path: "/event", profile: { fullName: "Asha Example", email: "asha@example.com" } });
     expect(r.posts).toEqual(["/event:Asha Example,asha@example.com"]); expect(r.sent.join()).not.toMatch(/Asha|asha@/); expect(r.out?.status).toBe("DONE");
+  }, 300_000);
+  it.each([
+    ["Send an email to asha@example.com about the fair saying We start at nine", "/mail", "/mail/send:asha@example.com,the fair,We start at nine", "DONE"],
+    ["Create an event called Science Fair on 12 January 2030 at 10:30 am", "/calendar", "/calendar/save:Science Fair,2030-01-12,10:30", "DONE"],
+    ["Recharge my phone 98765 43210 with 239 plan", "/bills", "/bills/pay:98765 43210,239", "AT_PAYMENT"],
+    ["Cancel my Spotify subscription", "/subscriptions", "/subscriptions/cancel:Spotify", "DONE"],
+    ["Raise a support ticket about a late delivery", "/support", "/support/send:a late delivery,a late delivery", "DONE"],
+  ])("everyday: %s", async (request, path, post, status) => {
+    const r = await run(request, { planner: planner(), path });
+    expect(r.posts).toEqual([post]); expect(r.out?.status).toBe(status); expect(r.sent.join()).not.toMatch(/asha@|We start|43210|late delivery/);
   }, 300_000);
   it("completes a nine-page form and asks once the second time", async () => {
     const journal = new A.Journal(new A.MemoryBackend());

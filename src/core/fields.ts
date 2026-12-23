@@ -3,10 +3,10 @@ import { digest } from "./fingerprint.js";
 import { detect } from "./injection.js";
 import { redact } from "./redact.js";
 import { clip } from "./text.js";
-import type { ControlInfo, Goal, Operation, Snapshot } from "./types.js";
+import { PAYMENT_OPERATIONS, SENDS_FORM, type ControlInfo, type Goal, type Operation, type Snapshot } from "./types.js";
 
 /** Tasks that can span several pages of fields. */
-export const FORM_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>(["SUBMIT_FORM", "SUBMIT_LEAVE", "REACH_PAYMENT"]);
+export const FORM_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>([...SENDS_FORM, ...PAYMENT_OPERATIONS]);
 
 const NEXT = /^\W*(save (and|&) )?(next|continue)\b|^\W*proceed( to (the )?next\b.*)?\W*$/i;
 const NOT_NEXT = /\b(check ?out|pay|payment|order|submit|confirm|book|finish|buy|purchase)\b/i;
@@ -36,6 +36,22 @@ export function fieldName(c: ControlInfo): string {
   const name = words.map((w, i) => (i ? w.charAt(0).toUpperCase() + w.slice(1) : w)).join("").slice(0, 40);
   const odd = !/^[a-z][a-zA-Z0-9]{1,39}$/.test(name) || detect(c.label).length > 0 || redact(c.label, []) !== c.label.replace(/\s+/g, " ").normalize("NFKC");
   return odd ? `field${digest([c.label, c.name]).slice(0, 8)}` : name;
+}
+
+/** The same field has many labels. Within one kind of task they mean the same value. */
+const ALIASES: Readonly<Partial<Record<Operation, readonly (readonly [RegExp, string])[]>>> = {
+  SEND_EMAIL: [[/^(to|recipients?|send to|e-?mail|(to|recipients?) e-?mail)( address)?$/, "to"], [/^(message|body|text|content|(e-?mail|message) (body|text)|compose e-?mail|write (a |your )?message)$/, "message"], [/^((e-?mail )?subject( line)?)$/, "subject"]],
+  CREATE_EVENT: [
+    [/^(name|subject|(add |event |meeting )?(title|name))$/, "title"], [/^((start |event |meeting )?(date|day)|when)$/, "date"], [/^((start|event|meeting) time|time|from|starts?( at)?)$/, "time"],
+    [/^(end time|until|ends?( at)?)$/, "endTime"], [/^((add |invite )?(guests?|attendees|participants|invitees|people)( e-?mails?)?|invite)$/, "guests"],
+  ],
+  OPEN_TICKET: [[/^((issue |ticket |complaint )?(subject|title|summary))$/, "subject"], [/^(message|details|((issue|problem|complaint|ticket) )?(description|details)|issue|problem|complaint|describe .*|(what is|whats) (your|the) (issue|problem))$/, "description"]],
+  PAY_BILL: [[/^((recharge|bill|top ?up|payment) )?amount$/, "amount"], [/^(ca|consumer|service connection) (number|no|id)$/, "consumerNumber"], [/^(customer|subscriber|smart ?card) (number|no|id)$/, "customerId"], [/^(vehicle|car|vehicle registration) (number|no)$/, "vehicleNumber"]],
+};
+/** Name of a field within a task. */
+export function taskFieldName(goal: Goal, c: ControlInfo): string {
+  const label = (c.label || c.name.replace(/[_-]/g, " ")).normalize("NFKC").toLowerCase().replace(/['’]/g, "").replace(/\([^)]*\)/g, " ").replace(/\b(enter|please)\b/g, " ").replace(/[^\p{L}\p{N}-]+/gu, " ").trim();
+  return ALIASES[goal.operation]?.find(([re]) => re.test(label))?.[1] ?? fieldName(c);
 }
 
 export interface FieldInfo {
@@ -71,7 +87,9 @@ export function formFields(goal: Goal, snap: Snapshot): PageField[] {
     .sort((a, b) => b.length - a.length)[0] ?? [];
   const seen = new Set<string>();
   return best.flatMap((control) => {
-    const name = fieldName(control);
+    const name = taskFieldName(goal, control);
+    // Copies of an email are the user's own choice on the page.
+    if (goal.operation === "SEND_EMAIL" && /^b?cc$/i.test(name)) return [];
     // Two fields with one name cannot be told apart, so only the first is filled.
     if (seen.has(name)) return [];
     seen.add(name);

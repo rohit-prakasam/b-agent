@@ -1,6 +1,6 @@
 import { FORM_OPERATIONS, isNext } from "./fields.js";
 import { mentions } from "./text.js";
-import type { ControlEffect, ControlInfo, Evidence, Goal, Operation, RecordInfo, Snapshot } from "./types.js";
+import { PAYMENT_OPERATIONS, SENDS_FORM, type ControlEffect, type ControlInfo, type Evidence, type Goal, type Operation, type RecordInfo, type Snapshot } from "./types.js";
 
 /**
  * What a control does and whether it matches the goal, judged by trusted code.
@@ -17,8 +17,20 @@ const MATCH: Readonly<Partial<Record<Operation, RegExp>>> = {
   UPDATE_PROFILE: /\b(save|update)\b/i,
   SELECT_ITEM: /\b(add to (cart|bag|basket)|select|choose)\b/i,
   DOWNLOAD: /\b(download|export|save|pdf|receipt)\b/i,
+  SEND_EMAIL: /^\W*send( (e-?mail|mail|message|now))?\W*$/i,
+  CREATE_EVENT: /^\W*(save|create|schedule|add|send|book|done|confirm)( (the )?(event|meeting|invite|invitations?|invites|to calendar|& send|and send))?\W*$/i,
+  OPEN_TICKET: /^\W*(submit|send|raise|create|open|log|file|register|lodge)( (a |the |my |your )?((support |service )?(ticket|request|complaint|grievance|case|issue)))?\W*$/i,
+  PAY_BILL: /\b(checkout|check out|proceed|continue|recharge|top ?-?up|next)\b/i,
+  // A plain "Cancel" usually closes something, so it never matches.
+  CANCEL_SUBSCRIPTION: /\b(cancel (my |the |your )?([\w+]+ )?(subscription|membership|plan|(free )?trial|auto-?renew(al)?)|(confirm|finish|complete) cancell?ation|unsubscribe|end (my |the |your )?(subscription|membership)|turn off auto-?renew(al)?)\b/i,
 };
-const DANGER = /\b(delete|remove|drop|withdraw|unenrol+|unregister|unsubscribe|deactivate|cancel (my |the )?(order|booking|account|registration|subscription)|transfer|log ?out|sign ?out)\b/i;
+/** Buttons that open an empty form for the task. They are not the final button, even if they sound like it. */
+const OPENS: Readonly<Partial<Record<Operation, RegExp>>> = {
+  SEND_EMAIL: /^\W*(compose|new (e-?mail|mail|message))\W*$/i, OPEN_DRAFT: /^\W*(compose|new (e-?mail|mail|message))\W*$/i, CREATE_EVENT: /^\W*((new|create|add|schedule)( (a |an )?(new )?(event|meeting))?)\W*$/i,
+  OPEN_TICKET: /^\W*((new|raise|create|open|file|log|lodge)( (a |an )?(new )?((support |service )?(ticket|request|complaint|grievance|case)))?)\W*$/i,
+};
+export const opensForm = (goal: Goal, c: ControlInfo, hasFields: boolean): boolean => !hasFields && !c.form && (c.kind === "button" || c.kind === "submit") && (OPENS[goal.operation]?.test(c.label) ?? false);
+const DANGER = /\b(delete|remove|drop|withdraw|unenrol+|unregister|unsubscribe|deactivate|cancel (my |the |your )?([\w+]+ )?(order|booking|account|registration|subscription|membership|plan|(free )?trial|appointment|reservation|ticket|auto-?renew(al)?)|end (my |the |your )?(subscription|membership)|turn off auto-?renew(al)?|transfer|log ?out|sign ?out)\b/i;
 const MONEY = /\b(pay( now| rs| ₹| \$|ment)?|place (the |my |your )?order|complete (the |my |your )?(purchase|order)|buy now|donate|transfer)\b/i;
 const COMMITS = /\b(submit|send|apply|register|enrol+|book|confirm|order|save|update|accept|agree|sign up|post|publish|finish|request|check ?out|proceed)\b/i;
 const SAFE = /^\W*(search|find|go|filter|sort|apply filters?|show|view|details|more|load more|next|previous|prev|back|close|dismiss|cancel|no thanks|not now|later|skip|menu|expand|collapse|open|browse|add to (cart|bag|basket)|select|choose|see all|clear|×|x)\b/i;
@@ -35,8 +47,15 @@ export function effectOf(c: ControlInfo, goal: Goal): ControlEffect {
     return isForbiddenField(c) ? "forbidden" : "reversible";
   }
   const own = MATCH[goal.operation]?.test(c.label) ?? false;
-  if (DANGER.test(c.label) && !(goal.operation === "DROP_COURSE" && own)) return "forbidden";
-  if (MONEY.test(c.label) && goal.operation !== "PAY_FEE" && !(goal.operation === "REACH_PAYMENT" && /\b(proceed|checkout|continue|buy now)\b/i.test(c.label))) return "forbidden";
+  const cancels = goal.operation === "CANCEL_SUBSCRIPTION";
+  if (DANGER.test(c.label) && !(goal.operation === "DROP_COURSE" && own)) {
+    // "Cancel subscription and delete account" does more than the task allows.
+    if (!cancels || !own || DANGER.test(c.label.replace(MATCH.CANCEL_SUBSCRIPTION as RegExp, " "))) return "forbidden";
+  }
+  if (cancels && own) return c.kind === "link" ? "unknown" : "consequential";
+  // Next to a cancellation, a plain "Cancel" can mean either answer.
+  if (cancels && /^\W*cancel\b/i.test(c.label)) return "unknown";
+  if (MONEY.test(c.label) && goal.operation !== "PAY_FEE" && !(PAYMENT_OPERATIONS.has(goal.operation) && /\b(proceed|checkout|continue|buy now)\b/i.test(c.label))) return "forbidden";
   if (c.kind === "link") {
     if (c.href === null || !/^https?:/i.test(c.href)) return SAFE.test(c.label) ? "reversible" : "unknown";
     if (goal.operation === "DOWNLOAD" || !COMMITS.test(c.label)) return "none";
@@ -45,6 +64,8 @@ export function effectOf(c: ControlInfo, goal: Goal): ControlEffect {
   }
   // Moving to the next page of a form sends data, but it is not the final step. The user decides, or an adapter does.
   if (FORM_OPERATIONS.has(goal.operation) && isNext(c) && c.form?.method !== "get") return "unknown";
+  // Words such as "Open" are harmless elsewhere, but here they can send the request.
+  if (own && !isNext(c) && (goal.operation === "PAY_BILL" || goal.operation === "SEND_EMAIL" || goal.operation === "CREATE_EVENT" || goal.operation === "OPEN_TICKET")) return "consequential";
   if (c.form) {
     if (c.form.method === "post") return goal.operation === "SELECT_ITEM" && own ? "reversible" : "consequential";
     if (c.form.method === "get" && !c.form.scripted) return COMMITS.test(c.label) && !SAFE.test(c.label) ? "consequential" : "reversible";
@@ -83,11 +104,13 @@ export function bindEvidence(goal: Goal, c: ControlInfo, snap: Snapshot, origins
   try { action = new URL(c.form.action, snap.url); } catch { return l3("The form address is not valid"); }
   if (!origins.includes(action.origin)) return wrong("The form sends data to another site");
 
-  if (goal.operation !== "SUBMIT_FORM" && goal.operation !== "REACH_PAYMENT" && goal.operation !== "SUBMIT_LEAVE") {
+  if (!FORM_OPERATIONS.has(goal.operation)) {
     // The record must name this item and no sibling record may claim the same identity.
     const inRecord = record !== null && mentions(record.text, goal.resource);
     const review = record === null && snap.headings.some((h) => mentions(h, goal.resource));
-    if (!inRecord && !review) return (record !== null ? wrong : l3)("The item next to this button is not the requested one");
+    // A service often does not name itself, so a single cancel button is left to the user.
+    const only = goal.operation === "CANCEL_SUBSCRIPTION" && snap.controls.filter((x) => (x.kind === "button" || x.kind === "submit") && MATCH.CANCEL_SUBSCRIPTION?.test(x.label)).length === 1;
+    if (!inRecord && !review) return (record !== null && !only ? wrong : l3)("The item next to this button is not the requested one");
     if (inRecord && snap.records.filter((r) => mentions(r.text, goal.resource) && snap.controls.some((x) => x.recordRef === r.ref && x.kind === "submit")).length > 1) {
       return l3("More than one entry matches the requested item");
     }
@@ -96,7 +119,7 @@ export function bindEvidence(goal: Goal, c: ControlInfo, snap: Snapshot, origins
     }
     if (!c.form.fieldNames.some((f) => ITEM_FIELD.test(f)) && !mentions(action.pathname, goal.resource)) return l3("The form does not say which item it changes");
   }
-  if ((goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE") && record !== null && !mentions(record.text, goal.resource) &&
+  if (SENDS_FORM.has(goal.operation) && record !== null && !mentions(record.text, goal.resource) &&
     snap.controls.some((x) => x.ref !== c.ref && x.recordRef !== null && x.recordRef !== c.recordRef && x.label === c.label)) {
     return wrong("This button belongs to one entry in a list, not to the form");
   }
@@ -130,6 +153,15 @@ const APPLIED: Readonly<Partial<Record<Operation, RegExp>>> = {
 const FORM_DONE = /\b(submitted|received|thank you|thanks for|booked|confirmed|registration (is )?complete|successfully sent|has been sent)\b/i;
 const FAILED = /\b(failed|error|could not|cannot|can't|unable|declined|rejected|not (submitted|saved|registered|enrolled|complete)|invalid|is required)\b/i;
 
+/** Results of the tasks that use other words than an ordinary form. */
+const SENT: Readonly<Partial<Record<Operation, RegExp>>> = {
+  SEND_EMAIL: /\b(e-?mail|mail|message)( has been| was| is)?( successfully)? sent\b|\bsuccessfully sent\b/i,
+  CREATE_EVENT: /\b(event|meeting|invitations?|invites?)\b[^.]*\b(created|saved|scheduled|added|sent|booked|confirmed)\b/i,
+  OPEN_TICKET: /\b(ticket|complaint|grievance|request|case)\b[^.]*\b(created|raised|registered|logged|lodged|opened|submitted|received)\b/i,
+};
+const CANCELLED = /\b(cancell?ed|unsubscribed|cancell?ation (is |has been |was )?(confirmed|complete|successful)|auto-?renew(al)? (is |has been |was )?(turned )?off)\b/i;
+const THIS_PLAN = /\b(your|the|this) (subscription|membership|plan|(free )?trial|auto-?renew(al)?)\b|\bunsubscribed\b/i;
+
 export type Outcome = { readonly state: "APPLIED" | "NOT_APPLIED" | "UNCLEAR"; readonly evidence: readonly string[] };
 
 /** Words that turn "registered" into a failure, a condition or a future event. */
@@ -149,25 +181,28 @@ const says = (u: Unit, re: RegExp): boolean => u.parts.some((p) => re.test(p) &&
  * before the action proves nothing, so it is ignored.
  */
 export function verifyOutcome(goal: Goal, before: Snapshot | null, after: Snapshot): Outcome {
-  if (goal.operation === "REACH_PAYMENT") return after.signals.payment ? { state: "APPLIED", evidence: [after.url] } : { state: "UNCLEAR", evidence: [] };
+  if (PAYMENT_OPERATIONS.has(goal.operation)) return after.signals.payment ? { state: "APPLIED", evidence: [after.url] } : { state: "UNCLEAR", evidence: [] };
   const old = new Set(before ? units(before).map((u) => u.text) : []);
   const fresh = units(after).filter((u) => !old.has(u.text));
-  const isForm = goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE";
-  if (isForm) {
-    const good = fresh.filter((u) => says(u, FORM_DONE) && !FAILED.test(u.text)).map((u) => u.text);
+  if (SENDS_FORM.has(goal.operation)) {
+    const done = SENT[goal.operation] ?? FORM_DONE;
+    const good = fresh.filter((u) => says(u, done) && !FAILED.test(u.text)).map((u) => u.text);
     const bad = fresh.filter((u) => FAILED.test(u.text)).map((u) => u.text);
     if (good.length > 0 && bad.length === 0) return { state: "APPLIED", evidence: good.slice(0, 3) };
     if (bad.length > 0 && good.length === 0) return { state: "NOT_APPLIED", evidence: bad.slice(0, 3) };
     return { state: "UNCLEAR", evidence: [] };
   }
-  const re = APPLIED[goal.operation];
-  const about = (before ? fresh : units(after)).filter((u) => mentions(u.text, goal.resource));
+  const cancels = goal.operation === "CANCEL_SUBSCRIPTION";
+  const re = cancels ? CANCELLED : APPLIED[goal.operation];
+  // "Your subscription is cancelled" counts only as a new message, never as old page text.
+  const about = (before ? fresh : units(after)).filter((u) => mentions(u.text, goal.resource) || (cancels && before !== null && THIS_PLAN.test(u.text)));
   // Structured records outrank messages: a banner can claim anything.
   const recs = after.records.filter((r) => mentions(r.text, goal.resource));
   const dropped = goal.operation === "DROP_COURSE";
   const good = re ? about.filter((u) => says(u, re) || (dropped && u.parts.some((p) => /^\W*not (registered|enrolled)\W*$/i.test(p)))).map((u) => u.text) : [];
   const bad = about.map((u) => u.text).filter((t) => FAILED.test(t) && !good.includes(t));
-  const recSaysNo = recs.length > 0 && !dropped && recs.every((r) => /\b(not registered|not enrolled|unpaid|not paid)\b/i.test(r.text));
+  const stillActive = cancels && recs.some((r) => /\b(active|renews)\b/i.test(r.text) && !CANCELLED.test(r.text));
+  const recSaysNo = stillActive || recs.length > 0 && !dropped && recs.every((r) => /\b(not registered|not enrolled|unpaid|not paid)\b/i.test(r.text));
   if (good.length > 0 && bad.length === 0 && !recSaysNo) return { state: "APPLIED", evidence: good.slice(0, 3) };
   if (bad.length > 0 && good.length === 0) return { state: "NOT_APPLIED", evidence: bad.slice(0, 3) };
   return { state: "UNCLEAR", evidence: [] };

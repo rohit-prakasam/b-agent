@@ -1,6 +1,6 @@
 import type { ActionSummary, DetailsRequest, UserPort } from "../core/engine.js";
 import type { RunRecord } from "../core/journal.js";
-import type { Status } from "../core/types.js";
+import { isOneTime, type Status } from "../core/types.js";
 
 /** A question only the user can answer. Both apps render the same set. */
 export type Ask =
@@ -44,7 +44,7 @@ export function createUserPort(change: ChangeView, signal: AbortSignal, saveDeta
     release: (site, names) => ask<boolean>((answer) => ({ kind: "release", site, names, answer })),
     details: async (request) => {
       const r = await ask<{ values: Readonly<Record<string, string>>; save: boolean } | null>((answer) => ({ kind: "details", request, answer }));
-      if (r?.save) await saveDetails?.(r.values);
+      if (r?.save) await saveDetails?.(Object.fromEntries(Object.entries(r.values).filter(([k]) => !isOneTime(request.task.operation, k))));
       return r?.values ?? null;
     },
     takeOver: (reason) => ask<boolean>((answer) => ({ kind: "takeOver", reason, answer })),

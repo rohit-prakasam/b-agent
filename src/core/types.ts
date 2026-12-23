@@ -1,18 +1,32 @@
 export type Operation =
   | "READ" | "DOWNLOAD" | "SELECT_ITEM" | "UPDATE_PROFILE" | "OPEN_DRAFT"
   | "REGISTER_COURSE" | "DROP_COURSE" | "PAY_FEE" | "SUBMIT_LEAVE"
-  | "REACH_PAYMENT" | "SUBMIT_FORM";
+  | "REACH_PAYMENT" | "SUBMIT_FORM"
+  | "SEND_EMAIL" | "CREATE_EVENT" | "OPEN_TICKET" | "PAY_BILL" | "CANCEL_SUBSCRIPTION";
 
 export const OPERATIONS: readonly Operation[] = [
   "READ", "DOWNLOAD", "SELECT_ITEM", "UPDATE_PROFILE", "OPEN_DRAFT",
   "REGISTER_COURSE", "DROP_COURSE", "PAY_FEE", "SUBMIT_LEAVE",
   "REACH_PAYMENT", "SUBMIT_FORM",
+  "SEND_EMAIL", "CREATE_EVENT", "OPEN_TICKET", "PAY_BILL", "CANCEL_SUBSCRIPTION",
 ];
 
 export const NEEDS_APPROVAL: ReadonlySet<Operation> = new Set<Operation>([
   "REGISTER_COURSE", "DROP_COURSE", "PAY_FEE", "SUBMIT_LEAVE",
   "REACH_PAYMENT", "SUBMIT_FORM",
+  "SEND_EMAIL", "CREATE_EVENT", "OPEN_TICKET", "PAY_BILL", "CANCEL_SUBSCRIPTION",
 ]);
+
+/** These end at the payment page. The user pays there. */
+export const PAYMENT_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>(["REACH_PAYMENT", "PAY_BILL"]);
+/** These send one form. An old message on the page never proves that it was sent. */
+export const SENDS_FORM: ReadonlySet<Operation> = new Set<Operation>(["SUBMIT_FORM", "SUBMIT_LEAVE", "SEND_EMAIL", "CREATE_EVENT", "OPEN_TICKET"]);
+
+/** Details of a person or account that may be saved and used again in these tasks. */
+const REUSABLE = /^(fullName|firstName|lastName|email|phone|address|city|pinCode|dateOfBirth|consumerNumber|customerId|vehicleNumber)$/;
+/** An email text, a meeting date or an amount belongs to one task. It is never saved or used again. */
+export const isOneTime = (op: Operation, name: string): boolean =>
+  (op === "SEND_EMAIL" || op === "OPEN_DRAFT" || op === "CREATE_EVENT" || op === "OPEN_TICKET" || op === "PAY_BILL") && !REUSABLE.test(name);
 
 /**
  * What the planner wants to do next.

@@ -5,14 +5,14 @@ import type { PageReader, PerformResult } from "../page-reader/index.js";
 import { DEFAULT_LIMITS, type Limits } from "./config.js";
 import { fieldName, FORM_OPERATIONS, formFields, isNext, openChoices, type FieldInfo, type PageField } from "./fields.js";
 import { draftButton, learnedFields, learnedNext, locate, pathShape, Trace, type Catalog } from "./knowledge.js";
-import { bindEvidence, effectOf, prerequisites, verifyOutcome, type Binding, type SiteAdapter } from "./effects.js";
+import { bindEvidence, effectOf, opensForm, prerequisites, verifyOutcome, type Binding, type SiteAdapter } from "./effects.js";
 import { digest } from "./fingerprint.js";
 import { Journal, JournalError, type GoalOutcome, type RunRecord } from "./journal.js";
 import { buildSafeView, plannerInput, type AttachmentText, type PromptShield, type SafeView } from "./planner-input.js";
 import { decide, deniedByProfile } from "./policy.js";
 import { InvalidProposal, parseProposal } from "./schema.js";
 import { mentions } from "./text.js";
-import type { ControlInfo, Goal, PrivacyMode, ProfileName, Proposal, Snapshot, Status } from "./types.js";
+import { isOneTime, PAYMENT_OPERATIONS, SENDS_FORM, type ControlInfo, type Goal, type PrivacyMode, type ProfileName, type Proposal, type Snapshot, type Status } from "./types.js";
 import { checkUrl } from "./url.js";
 
 /** Page access supplied by each app. Every method may reject if the page is gone. */
@@ -98,17 +98,23 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.4.2", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.4.3", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 
 /** Which saved detail a field asks for. Used to stop a value going into the wrong field. */
+/** One-time values and the labels they may go into. */
+const TASK_KINDS: Readonly<Record<string, RegExp>> = {
+  to: /\b(to|recipients?|e-?mails?)\b/i, guests: /\b(guests?|attendees|participants|invit\w*|people)\b/i, message: /\b(message|body|text|content|compose|e-?mail)\b/i, subject: /\b(subject|title|summary)\b/i,
+  description: /\b(descri\w+|details?|message|issue|problem|complaint)\b/i, amount: /\bamount\b/i,
+};
 const FIELD_KINDS: readonly (readonly [RegExp, RegExp])[] = [
   [/e-?mail/i, /e-?mail/i], [/phone|mobile|tel\b|whatsapp/i, /phone|mobile|tel/i], [/pin ?code|postal|zip/i, /pin|postal|zip/i],
   [/\baddress|street/i, /address|street/i], [/\bcity|town/i, /city|town/i], [/birth|\bdob\b/i, /birth|dob/i],
 ];
 export function valueFits(name: string, c: ControlInfo): boolean {
   const field = `${c.label} ${c.name.replace(/[_-]/g, " ")} ${c.autocomplete}`;
+  if (Object.hasOwn(TASK_KINDS, name)) return (TASK_KINDS[name] as RegExp).test(field);
   const words = name.replace(/([A-Z])/g, " $1");
   for (const [f, v] of FIELD_KINDS) if (f.test(field) || v.test(words)) return f.test(field) && v.test(words);
   return true;
@@ -122,6 +128,8 @@ export class Engine {
   private readonly released = new Set<string>();
   /** Saved details plus those entered during the task. */
   private readonly values: Record<string, string>;
+  /** One-time answers given in this task, as "goal name". */
+  private readonly oneTime = new Set<string>();
   private catalogs = new Map<string, Catalog>();
   /** Goals whose whole form the user confirmed at the start. */
   private readonly confirmed = new Set<string>();
@@ -186,6 +194,12 @@ export class Engine {
     return Object.fromEntries([...run.goals.flatMap((g) => Object.entries(g.params).map(([k, v]) => [`goal.${k}`, v] as const)), ...Object.entries(this.values).map(([k, v]) => [`profile.${k}`, v] as const)].filter(([, v]) => v));
   }
 
+  /** A saved or typed value this goal may use. A one-time answer from another task stays unused. */
+  private value(goal: Goal, name: string): string {
+    if (isOneTime(goal.operation, name) && !this.oneTime.has(`${goal.goalId} ${name}`)) return "";
+    return Object.hasOwn(this.values, name) ? this.values[name] ?? "" : "";
+  }
+
   private known(run: RunRecord): string[] { return [...Object.values(this.values), ...run.goals.flatMap((g) => Object.values(g.params))].filter(Boolean); }
 
   /** From the second task on, the form is known, so every value is asked for before the first page. */
@@ -207,12 +221,12 @@ export class Engine {
     const { journal, user } = this.d;
     await journal.updateRun(run.runId, { status: "NEEDS_DETAILS" });
     user.status("NEEDS_DETAILS", "");
-    const plain = fields.map((f) => ({ name: f.name, label: f.label, kind: f.kind, format: f.format, required: f.required, options: f.options, page: f.page, value: this.values[f.name] ?? "" }));
+    const plain = fields.map((f) => ({ name: f.name, label: f.label, kind: f.kind, format: f.format, required: f.required, options: f.options, page: f.page, value: this.value(goal, f.name) }));
     const got = await user.details({ site: origin, task: goal, whole, pages, fields: plain }, signal);
     if (!got) throw new Stopped("USER_STOPPED");
     for (const f of plain) {
       const v = (got[f.name] ?? "").trim();
-      if (v) { this.values[f.name] = v; this.released.add(`${origin} profile.${f.name}`); }
+      if (v) { this.values[f.name] = v; this.oneTime.add(`${goal.goalId} ${f.name}`); this.released.add(`${origin} profile.${f.name}`); }
     }
     await journal.log(run.runId, "details", { whole, names: plain.map((f) => f.name).join(","), value: null });
   }
@@ -287,7 +301,7 @@ export class Engine {
       }
       const path = pathShape(snap.url);
       if (path !== lastPath) { lastPath = path; await journal.log(run.runId, "navigate", { url: path }); }
-      const atPay = open.find((g) => g.operation === "REACH_PAYMENT");
+      const atPay = open.find((g) => PAYMENT_OPERATIONS.has(g.operation));
       if (atPay && snap.signals.payment) {
         run = await this.outcome(run, atPay.goalId, { status: "AT_PAYMENT", reason: "PAYMENT_PAGE", evidence: [snap.url] });
         continue;
@@ -308,14 +322,14 @@ export class Engine {
       if (!view.quarantined) this.trace.see(snap, fields, known);
       if (feedbackView !== snap.viewId) { feedback = []; feedbackView = snap.viewId; }
       const valueRefs = [
-        ...Object.keys(this.values).filter((k) => this.values[k]).map((k) => `profile.${k}`),
+        ...Object.keys(this.values).filter((k) => this.value(first, k)).map((k) => `profile.${k}`),
         ...new Set(open.flatMap((g) => Object.keys(g.params).map((k) => `goal.${k}`))),
       ];
       const here = new URL(snap.url).origin;
       const pageKey = `${path} ${snap.headings.join("|")} ${fields.map((f) => f.name).join()}`;
       let local: { proposal: Proposal; field: PageField } | null = null;
       if (!view.quarantined) {
-        const has = (f: PageField): boolean => Boolean(first.params[f.name] ?? this.values[f.name]);
+        const has = (f: PageField): boolean => Boolean(first.params[f.name] ?? this.value(first, f.name));
         const missing = fields.filter((f) => !f.control.filled && !has(f) && !asked.has(f.name) && (f.required || first.operation !== "REACH_PAYMENT"));
         if (missing.length > 0) {
           missing.forEach((f) => asked.add(f.name));
@@ -381,10 +395,10 @@ export class Engine {
       }
       const control = snap.controls.find((c) => c.ref === proposal.controlRef) as ControlInfo;
       // A planner may call "Next" the final action. It is not, so the result must not be judged by it.
-      if (proposal.step === "act" && FORM_OPERATIONS.has(goal.operation) && isNext(control)) proposal = { ...proposal, step: "open" };
+      if (proposal.step === "act" && FORM_OPERATIONS.has(goal.operation) && (isNext(control) || opensForm(goal, control, fields.length > 0))) proposal = { ...proposal, step: "open" };
       const isField = control.kind === "text" || control.kind === "select";
       const value = this.resolve(goal, proposal.valueRef);
-      const effect = !view.quarantined && draftButton(this.d.adapters ?? [], control, snap) ? "reversible" as const : effectOf(control, goal);
+      const effect = !view.quarantined && draftButton(this.d.adapters ?? [], control, snap) ? "reversible" as const : opensForm(goal, control, fields.length > 0) ? "unknown" as const : effectOf(control, goal);
       const bind = proposal.step === "act" ? bindEvidence(goal, control, snap, run.origins, this.d.adapters) : null;
       const origin = new URL(snap.url).origin;
       const linkOk = control.kind !== "link" || !control.href || !/^https?:/i.test(control.href) || checkUrl(control.href, { approved: run.origins, exempt: this.d.exemptOrigins ?? [] }).ok;
@@ -467,8 +481,8 @@ export class Engine {
   private resolve(goal: Goal, ref: string | null): string | null {
     if (!ref) return null;
     const [scope, name] = ref.split(".") as [string, string];
-    const from = scope === "goal" ? goal.params : this.values;
-    return Object.hasOwn(from, name) ? from[name] || null : null;
+    if (scope === "profile") return this.value(goal, name) || null;
+    return Object.hasOwn(goal.params, name) ? goal.params[name] || null : null;
   }
 
   /**
@@ -495,8 +509,7 @@ export class Engine {
         : { status: "NOT_DONE", reason: "NOT_FOUND", evidence: [] });
     }
     const v = verifyOutcome(goal, null, snap);
-    const isForm = goal.operation === "SUBMIT_FORM" || goal.operation === "SUBMIT_LEAVE";
-    return this.outcome(run, goal.goalId, v.state === "APPLIED" && !isForm
+    return this.outcome(run, goal.goalId, v.state === "APPLIED" && !SENDS_FORM.has(goal.operation)
       ? { status: "DONE", reason: "ALREADY_DONE", evidence: v.evidence }
       : { status: "NOT_DONE", reason: "NO_EVIDENCE", evidence: [] });
   }
@@ -626,7 +639,7 @@ export class Engine {
     if (op && op.state !== to) await journal.transition(operationId, to);
     await journal.log(run.runId, "verify", { operation: goal.operation, result: to });
     return this.outcome(run, goal.goalId, to === "VERIFIED"
-      ? { status: goal.operation === "REACH_PAYMENT" ? "AT_PAYMENT" : "DONE", reason: "VERIFIED", evidence }
+      ? { status: PAYMENT_OPERATIONS.has(goal.operation) ? "AT_PAYMENT" : "DONE", reason: "VERIFIED", evidence }
       : { status: to === "UNKNOWN" ? "UNKNOWN" : "NOT_DONE", reason: to, evidence });
   }
 }

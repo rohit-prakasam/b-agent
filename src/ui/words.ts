@@ -3,6 +3,7 @@ import type { Goal, Operation, Status } from "../core/types.js";
 const VERB: Record<Operation, string> = {
   READ: "Find", DOWNLOAD: "Download", SELECT_ITEM: "Add to cart", UPDATE_PROFILE: "Update", OPEN_DRAFT: "Draft", REGISTER_COURSE: "Register for",
   DROP_COURSE: "Drop", PAY_FEE: "Pay", SUBMIT_LEAVE: "Submit leave:", REACH_PAYMENT: "Go to payment for", SUBMIT_FORM: "Fill and submit",
+  SEND_EMAIL: "Write and send", CREATE_EVENT: "Add to calendar:", OPEN_TICKET: "Send", PAY_BILL: "Go to payment for", CANCEL_SUBSCRIPTION: "Cancel subscription:",
 };
 export const goalText = (g: Pick<Goal, "operation" | "resource">): string => `${VERB[g.operation]} ${g.resource}`;
 
