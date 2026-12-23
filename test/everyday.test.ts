@@ -163,3 +163,18 @@ it("saves personal details but never one-time answers", async () => {
   expect(await answer).toEqual({ message: "private", subject: "s", phone: "1" });
   expect(saved).toEqual([{ phone: "1" }]);
 });
+
+it("offers the model only existing names in its answer format", () => {
+  const g = (goalId: string, operation: A.Operation, resource: string): A.Goal => ({ goalId, operation, resource, constraints: [], dependsOn: [], params: {} });
+  const s = A.proposalSchema({ goals: [g("g1", "READ", "notices"), g("g2", "SEND_EMAIL", "email")], doneGoals: ["g1"], controlRefs: new Set(["c1", "c2"]), viewId: "v1" }) as { properties: Record<string, { enum: unknown[] }> };
+  expect(["goalId", "operation", "resource", "controlRef", "viewId"].map((k) => s.properties[k]!.enum)).toEqual([["g2"], ["SEND_EMAIL"], ["email"], ["c1", "c2", null], ["v1"]]);
+});
+
+it("asks again when the provider refuses the model's own output, but not forever", async () => {
+  const good = JSON.stringify({ goalId: "g1", step: "finish", operation: "READ", resource: "x", controlRef: null, valueRef: null, evidenceRefs: [], viewId: "v" });
+  const planner = (bad: number, status = 400) => { let n = 0; const p = A.createPlanner({ provider: "groq", model: "openai/gpt-oss-120b", apiKey: "k" }, { waitMs: 1, fetch: async () => (n++ < bad ? new Response("{}", { status }) : Response.json({ choices: [{ finish_reason: "stop", message: { content: good } }], usage: { total_tokens: 1 } })) }); return { p, calls: () => n }; };
+  const input = { goals: [], doneGoals: [], valueRefs: [], viewId: "v", page: "", controlRefs: new Set<string>(), feedback: [] };
+  const a = planner(2); expect((await a.p.propose(input, new AbortController().signal)).tokens).toBe(1); expect(a.calls()).toBe(3);
+  const b = planner(9); await expect(b.p.propose(input, new AbortController().signal)).rejects.toMatchObject({ code: "REJECTED" }); expect(b.calls()).toBe(3);
+  const c = planner(9, 401); await expect(c.p.propose(input, new AbortController().signal)).rejects.toMatchObject({ code: "AUTH" }); expect(c.calls()).toBe(1);
+});

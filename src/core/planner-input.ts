@@ -122,11 +122,14 @@ export interface PlannerInput {
   readonly feedback: readonly string[];
 }
 
+/** An event's title, date and time are all masked. The model has to copy the name, so it gets a short one. */
+const EVENT_NAME = "calendar event";
+
 /** The only constructor for planner input. Rejects anything not produced by `buildSafeView`. */
 export function plannerInput(view: SafeView, rest: Omit<PlannerInput, "page">, values: Readonly<Record<string, string>> = {}): PlannerInput {
   if (typeof view !== "object" || view === null || !issued.has(view)) throw new TypeError("planner input requires a view from buildSafeView");
   // The request can hold private data too. It is masked here, so no adapter can forget to do it.
-  const goals = rest.goals.map((g) => ({ ...g, resource: maskForModel(g.resource, values), constraints: g.constraints.map((c) => maskForModel(c, values)), params: {} }));
+  const goals = rest.goals.map((g) => ({ ...g, resource: g.operation === "CREATE_EVENT" ? EVENT_NAME : maskForModel(g.resource, values), constraints: g.constraints.map((c) => maskForModel(c, values)), params: {} }));
   const feedback = rest.feedback.map((f) => maskForModel(f, values));
   for (const s of [...goals.flatMap((g) => [g.resource, ...g.constraints]), ...feedback, ...rest.valueRefs]) assertClean(s, []);
   return { ...rest, goals, feedback, page: view.promptSafeView };

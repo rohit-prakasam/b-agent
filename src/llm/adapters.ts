@@ -1,4 +1,4 @@
-import { PROPOSAL_JSON_SCHEMA } from "../core/schema.js";
+import { proposalSchema } from "../core/schema.js";
 import type { PlannerInput } from "../core/planner-input.js";
 import { checkUrl } from "../core/url.js";
 import { SYSTEM_PROMPT, userPrompt } from "./prompt.js";
@@ -63,7 +63,7 @@ interface Shape {
   read(json: Record<string, unknown>): { text: string; tokens: number };
 }
 
-function shape(c: ModelConfig, system: string, user: string, structured: boolean): Shape {
+function shape(c: ModelConfig, system: string, user: string, schema: object | null): Shape {
   const base = providerBase(c);
   if (c.provider === "anthropic") {
     return {
@@ -71,7 +71,7 @@ function shape(c: ModelConfig, system: string, user: string, structured: boolean
       headers: { "x-api-key": c.apiKey, "anthropic-version": "2026-10-21", "anthropic-dangerous-direct-browser-access": "true" },
       body: {
         model: c.model, max_tokens: 16_000, system, messages: [{ role: "user", content: user }],
-        ...(structured ? { output_config: { format: { type: "json_schema", schema: PROPOSAL_JSON_SCHEMA } } } : {}),
+        ...(schema ? { output_config: { format: { type: "json_schema", schema } } } : {}),
       },
       read(j) {
         const u = rec(j["usage"]);
@@ -90,7 +90,7 @@ function shape(c: ModelConfig, system: string, user: string, structured: boolean
       headers: { "x-goog-api-key": c.apiKey },
       body: {
         systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: user }] }],
-        ...(structured ? { generationConfig: { responseMimeType: "application/json" } } : {}),
+        ...(schema ? { generationConfig: { responseMimeType: "application/json" } } : {}),
       },
       read(j) {
         const cand = rec(arr(j["candidates"])[0]);
@@ -107,7 +107,7 @@ function shape(c: ModelConfig, system: string, user: string, structured: boolean
     headers: c.apiKey ? { authorization: `Bearer ${c.apiKey}` } : {},
     body: {
       model: c.model, messages: [{ role: "system", content: system }, { role: "user", content: user }],
-      ...(structured && (c.provider === "openai" || (c.provider === "groq" && c.model.startsWith("openai/gpt-oss-"))) ? { response_format: { type: "json_schema", json_schema: { name: "proposal", strict: true, schema: PROPOSAL_JSON_SCHEMA } } } : {}),
+      ...(schema && (c.provider === "openai" || (c.provider === "groq" && c.model.startsWith("openai/gpt-oss-"))) ? { response_format: { type: "json_schema", json_schema: { name: "proposal", strict: true, schema } } } : {}),
     },
     read(j) {
       const choice = rec(arr(j["choices"])[0]);
@@ -120,9 +120,9 @@ function shape(c: ModelConfig, system: string, user: string, structured: boolean
   };
 }
 
-async function call(c: ModelConfig, system: string, user: string, structured: boolean, doFetch: FetchLike, signal: AbortSignal, timeoutMs: number): Promise<{ text: string; tokens: number }> {
+async function call(c: ModelConfig, system: string, user: string, schema: object | null, doFetch: FetchLike, signal: AbortSignal, timeoutMs: number): Promise<{ text: string; tokens: number }> {
   if (!c.model) throw new ModelError("REJECTED");
-  const s = shape(c, system, user, structured);
+  const s = shape(c, system, user, schema);
   const ctl = new AbortController();
   let timedOut = false;
   const stop = (): void => ctl.abort();
@@ -169,9 +169,11 @@ export function createPlanner(c: ModelConfig, opt: { fetch?: FetchLike; timeoutM
     async propose(input, signal) {
       for (let tries = 0; ; tries++) {
         try {
-          const r = await call(c, SYSTEM_PROMPT, userPrompt(input), true, doFetch, signal, opt.timeoutMs ?? 60_000);
+          const r = await call(c, SYSTEM_PROMPT, userPrompt(input), proposalSchema(input), doFetch, signal, opt.timeoutMs ?? 60_000);
           return { output: parseJsonObject(r.text), tokens: r.tokens };
         } catch (e) {
+          // Some providers answer 400 when the model's own output broke the schema. The next try is usually fine.
+          if (e instanceof ModelError && e.code === "REJECTED" && e.status === 400 && tries < 2) { await pause(Math.min(opt.waitMs ?? 300, 300), signal); continue; }
           // A proposal has no effect, so asking again after a short limit is safe. A long limit is reported.
           const ms = e instanceof ModelError && e.code === "RATE_LIMIT" ? e.retryAfterMs ?? opt.waitMs ?? 15_000 : Infinity;
           if (ms > 65_000 || tries >= 3) throw e;
@@ -184,6 +186,6 @@ export function createPlanner(c: ModelConfig, opt: { fetch?: FetchLike; timeoutM
 
 /** Setup check. Sends no user or page data. */
 export async function testModel(c: ModelConfig, opt: { fetch?: FetchLike; timeoutMs?: number } = {}): Promise<void> {
-  const r = await call(c, "Reply with JSON only.", 'Reply with exactly {"ok":true}', false, opt.fetch ?? ((u, i) => fetch(u, i)), new AbortController().signal, opt.timeoutMs ?? 60_000);
+  const r = await call(c, "Reply with JSON only.", 'Reply with exactly {"ok":true}', null, opt.fetch ?? ((u, i) => fetch(u, i)), new AbortController().signal, opt.timeoutMs ?? 60_000);
   if (rec(parseJsonObject(r.text))["ok"] !== true) throw new ModelError("BAD_OUTPUT");
 }

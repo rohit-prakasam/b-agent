@@ -376,7 +376,9 @@ export class Engine {
           proposal = parseProposal(reply.output, refs);
           // The model copies the masked task text. Policy compares the real one.
           const shown = input.goals.find((g) => g.goalId === proposal.goalId), real = goals.get(proposal.goalId);
-          if (shown && real && proposal.resource === shown.resource) proposal = { ...proposal, resource: real.resource };
+          // Small copying differences are fine: goal id and operation still have to match exactly.
+          const same = (a: string, b: string): boolean => a.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "") === b.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+          if (shown && real && same(proposal.resource, shown.resource)) proposal = { ...proposal, resource: real.resource };
         }
         badOutput = 0;
       } catch (e) {
@@ -396,6 +398,13 @@ export class Engine {
       const control = snap.controls.find((c) => c.ref === proposal.controlRef) as ControlInfo;
       // A planner may call "Next" the final action. It is not, so the result must not be judged by it.
       if (proposal.step === "act" && FORM_OPERATIONS.has(goal.operation) && (isNext(control) || opensForm(goal, control, fields.length > 0))) proposal = { ...proposal, step: "open" };
+      // A filled form is finished with its own button. A link would leave the page and lose the answers.
+      if (control.kind === "link" && entered && FORM_OPERATIONS.has(goal.operation) && fields.length > 0 && fields.every((f) => f.control.filled) &&
+        snap.controls.some((c) => (c.kind === "submit" || c.kind === "button") && c.enabled && c.reachable && c.form && (isNext(c) || effectOf(c, goal) === "consequential"))) {
+        feedback.push(`${control.ref} would leave the filled form, press the form's button`);
+        if (feedback.length > 8) throw new Stopped("NO_PROGRESS");
+        continue;
+      }
       const isField = control.kind === "text" || control.kind === "select";
       const value = this.resolve(goal, proposal.valueRef);
       const effect = !view.quarantined && draftButton(this.d.adapters ?? [], control, snap) ? "reversible" as const : opensForm(goal, control, fields.length > 0) ? "unknown" as const : effectOf(control, goal);

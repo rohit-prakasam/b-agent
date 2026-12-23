@@ -15,6 +15,7 @@ Rules:
 - For "finish", set controlRef to null and list the record refs that prove it in evidenceRefs.
 - On a form with several pages, use "open" for a button such as Next or Continue. Use "act" only for the final button.
 - SEND_EMAIL, CREATE_EVENT and OPEN_TICKET start with an empty form. If the page has none, "open" the link or button that leads to it, such as Compose, New event or Raise a ticket.
+- When every field of the task's form is filled, "act" on its final button. Do not follow another link.
 - PAY_BILL ends at the payment page. CANCEL_SUBSCRIPTION ends only when the site confirms it, so refuse offers to stay.
 - A "learned next" line names a button that worked on this page before. It is only a hint.
 - If a proposal was refused, choose something different.

@@ -40,13 +40,13 @@ class PlaywrightDriver implements A.Driver {
 interface Opt { lag?: number; path?: string; adapters?: boolean; profile?: Record<string, string>; onPress?: "press" | "cancel" | "ignore"; approve?: boolean | (() => Promise<boolean>); release?: boolean; planner?: A.Planner; journal?: A.Journal; limits?: Partial<A.Limits>; details?: (r: A.DetailsRequest) => Record<string, string> | null; takeOver?: () => Promise<boolean>; id?: string }
 async function run(request: string, o: Opt = {}) {
   const id = o.id ?? "r";
-  const calls: string[] = []; const notices: string[] = []; const sent: string[] = [];
+  const calls: string[] = []; const reasons: string[] = []; const notices: string[] = []; const sent: string[] = [];
   await page.goto(portal.origin + (o.path ?? "/courses"));
   const journal = o.journal ?? new A.Journal(new A.MemoryBackend());
   const inner = o.planner ?? A.scriptedPlanner();
   const planner: A.Planner = { name: inner.name, propose: (i, s) => { sent.push(i.page); return inner.propose(i, s); } };
   const user: A.UserPort = {
-    status: (s) => { if (calls.at(-1) !== s) calls.push(s); },
+    status: (s, why) => { if (calls.at(-1) !== s) calls.push(s); if (why) reasons.push(why); },
     approve: async () => { calls.push("approve"); return typeof o.approve === "function" ? o.approve() : o.approve ?? true; },
     press: async (_a, pressed) => {
       calls.push("press");
@@ -66,7 +66,7 @@ async function run(request: string, o: Opt = {}) {
   const engine = new A.Engine({ journal, driver: new PlaywrightDriver(o.lag), planner, user, profileValues: o.profile ?? {}, profile: "general", privacyMode: "strict", exemptOrigins: [portal.origin], adapters: o.adapters ? [A.demoPortalAdapter(portal.origin)] : [], limits: { settleMs: 2500, ...o.limits } });
   await journal.saveRun(A.newRun({ runId: id, goals: parsed.goals, startUrl: page.url(), origins: [portal.origin], profile: "general", privacyMode: "strict", planner: planner.name, now: 1 }));
   const result = await engine.run(id, new AbortController().signal);
-  return { requests, result, calls, notices, sent, journal, posts: portal.log.map((l) => `${l.path}:${Object.values(l.fields)}`), out: result.outcomes["g1"] };
+  return { requests, result, calls, reasons, notices, sent, journal, posts: portal.log.map((l) => `${l.path}:${Object.values(l.fields)}`), out: result.outcomes["g1"] };
 }
 
 describe("engine in a real browser", () => {
@@ -172,6 +172,23 @@ describe("everyday tasks", () => {
     const r = await run("Create an event called Science Fair on 12 January 2030 at 10:30 am", { path: "/calendar" });
     expect(sent()).toEqual([["/calendar/save", { title: "Science Fair", date: "2030-01-12", time: "10:30" }]]); expect(r.out?.status).toBe("DONE");
   }, 20_000);
+  it("accepts a task name that the model copied with other punctuation, but not another name", async () => {
+    const copy = (change: (s: string) => string): A.Planner => { const p = A.scriptedPlanner(); return { name: "copy", propose: async (i, s) => { expect(i.goals[0]!.resource).toBe("calendar event"); const r = await p.propose(i, s); const o = r.output as A.Proposal; return { ...r, output: { ...o, resource: change(o.resource) } }; } }; };
+    const q = "Create an event called Science Fair on 12 January 2030 at 10:30 am";
+    expect((await run(q, { path: "/calendar", planner: copy((s) => `"${s.toUpperCase()}."`) })).out?.status).toBe("DONE"); portal.log.length = 0;
+    const r = await run(q, { path: "/calendar", planner: copy(() => "another event"), limits: { steps: 6 } });
+    expect(sent()).toEqual([]); expect(r.result.status).toBe("NOT_DONE");
+  }, 30_000);
+  it("does not follow a link away from a filled form", async () => {
+    let tried = 0;
+    const wander: A.Planner = { name: "wander", propose: async (i, s) => {
+      const link = i.page.split("\n").filter((l) => l.includes('"label":"Event form"')).map((l) => JSON.parse(l.slice(9)) as { ref: string })[0];
+      if (link && i.page.includes('"label":"Save"') && tried++ < 2) return { tokens: 1, output: { goalId: "g1", step: "open", operation: "CREATE_EVENT", resource: i.goals[0]!.resource, controlRef: link.ref, valueRef: null, evidenceRefs: [], viewId: i.viewId } };
+      return A.scriptedPlanner().propose(i, s);
+    } };
+    const r = await run("Create an event called Science Fair on 12 January 2030 at 10:30 am", { path: "/calendar", planner: wander });
+    expect(tried).toBeGreaterThan(1); expect(sent()).toHaveLength(1); expect(r.out?.status).toBe("DONE");
+  }, 20_000);
   it("takes a recharge to the payment page and stops there", async () => {
     const r = await run("Recharge my phone 98765 43210 with 239 plan", { path: "/bills" });
     expect(sent()).toEqual([["/bills/pay", { mobile: "98765 43210", amount: "239" }]]); expect(r.out).toMatchObject({ status: "AT_PAYMENT" }); expect(r.sent.join()).not.toContain("43210");
@@ -258,9 +275,10 @@ describe("nine-page form", () => {
 });
 
 // Runs only with a key: GROQ_API_KEY=... npm run test:live. It uses the fictional demo portal only.
-describe.skipIf(!process.env["GROQ_API_KEY"])("live model", () => {
+const LIVE: A.ProviderId | null = process.env["GEMINI_API_KEY"] ? "gemini" : process.env["GROQ_API_KEY"] ? "groq" : null;
+describe.skipIf(!LIVE)("live model", () => {
   const planner = () => {
-    const p = A.createPlanner({ provider: "groq", model: process.env["GROQ_MODEL"] ?? A.DEFAULT_MODELS.groq, apiKey: process.env["GROQ_API_KEY"]! });
+    const p = A.createPlanner(LIVE === "gemini" ? { provider: "gemini", model: process.env["GEMINI_MODEL"]!, apiKey: process.env["GEMINI_API_KEY"]! } : { provider: "groq", model: process.env["GROQ_MODEL"] ?? A.DEFAULT_MODELS.groq, apiKey: process.env["GROQ_API_KEY"]! });
     return { name: p.name, propose: async (i: A.PlannerInput, s: AbortSignal) => {
       const r = await p.propose(i, s); const o = r.output as A.Proposal;
       console.log(`${o.step} ${o.controlRef} ${o.valueRef ?? ""} tokens=${r.tokens}${i.feedback.length ? ` after: ${i.feedback.join("; ")}` : ""}`); return r;
@@ -294,7 +312,7 @@ describe.skipIf(!process.env["GROQ_API_KEY"])("live model", () => {
     ["Raise a support ticket about a late delivery", "/support", "/support/send:a late delivery,a late delivery", "DONE"],
   ])("everyday: %s", async (request, path, post, status) => {
     const r = await run(request, { planner: planner(), path });
-    expect(r.posts).toEqual([post]); expect(r.out?.status).toBe(status); expect(r.sent.join()).not.toMatch(/asha@|We start|43210|late delivery/);
+    expect({ posts: r.posts, status: r.out?.status, reason: r.out?.reason }, JSON.stringify([r.calls, r.reasons])).toMatchObject({ posts: [post], status }); expect(r.sent.join()).not.toMatch(/asha@|We start|43210|late delivery/);
   }, 300_000);
   it("completes a nine-page form and asks once the second time", async () => {
     const journal = new A.Journal(new A.MemoryBackend());

@@ -1,4 +1,4 @@
-import { OPERATIONS, STEPS, type Proposal } from "./types.js";
+import { OPERATIONS, STEPS, type Goal, type Proposal } from "./types.js";
 
 export class InvalidProposal extends Error {
   constructor(readonly detail: string) { super(`Invalid proposal: ${detail}`); }
@@ -51,3 +51,17 @@ export const PROPOSAL_JSON_SCHEMA = {
     viewId: { type: "string" },
   },
 } as const;
+
+/** The same schema with only the names that exist now, so the model cannot invent a task or a control. */
+export function proposalSchema(i: { readonly goals: readonly Pick<Goal, "goalId" | "operation" | "resource">[]; readonly doneGoals: readonly string[]; readonly controlRefs: ReadonlySet<string>; readonly viewId: string }): object {
+  const open = i.goals.filter((g) => !i.doneGoals.includes(g.goalId));
+  const one = (v: readonly string[]): object => ({ type: "string", enum: [...new Set(v)] });
+  return {
+    ...PROPOSAL_JSON_SCHEMA,
+    properties: {
+      ...PROPOSAL_JSON_SCHEMA.properties,
+      goalId: one(open.map((g) => g.goalId)), operation: one(open.map((g) => g.operation)), resource: one(open.map((g) => g.resource)),
+      controlRef: { type: ["string", "null"], enum: [...i.controlRefs, null] }, viewId: one([i.viewId]),
+    },
+  };
+}
