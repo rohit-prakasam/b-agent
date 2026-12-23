@@ -334,6 +334,7 @@ flowchart LR
 |---|---|
 | Control of the page | Our own Kotlin module. The page reader is injected into a separate script world, so the website cannot find it. |
 | Leaving the approved website | The module blocks main-page requests to other websites during a task, including form submissions and redirects. |
+| Sites without HTTPS or on a private network | Blocked until the user allows that exact address once. A warning explains the risk. The model key is sent over HTTPS only. |
 | Secrets | The model key is in Keystore storage. Saved details are encrypted with AES-256-GCM, and each row's name is bound to its content. |
 | Screenshots | Screens with private values block screenshots and screen recording. |
 | Backup | Turned off, including the transfer to a new phone. |
@@ -434,8 +435,8 @@ The structure is stored as a small knowledge graph. Pages are the nodes, and the
 | Core with a real model | `gpt-oss-120b`: seven older tasks and the five new ones, once each | Passed. The calendar task then failed in some repeats. |
 | Core with a real model | `gpt-oss-20b`, after the fixes: the five new tasks once, then the calendar task five times | All passed |
 | Extension | 4 unit tests, 5 tests with the built extension in Chromium | Pass, also with core 0.4.3 |
-| Android | 14 unit tests | Pass |
-| Android | Device test on Android 16 and Android 17 emulators, with adb, Maestro and Playwright | Version 0.1.1 passed once and failed once. Version 0.1.2 contains the fixes. |
+| Android | 18 unit tests | Pass |
+| Android | Device test on Android 16 and Android 17 emulators, with adb, Maestro and Playwright | Version 0.1.1 passed once and failed once. The first two complete runs of 0.1.2 passed, one before and one after the fixes. |
 | Android | The normal build opens a public website | Pass, opening only |
 
 **About these numbers.** Five runs are too few to state a reliability. The target in the plan is 200 tasks and 50 hostile pages, three times for each model. That has not been done.
