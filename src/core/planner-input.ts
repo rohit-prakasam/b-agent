@@ -39,6 +39,8 @@ export interface SafeViewOptions {
   readonly hideText?: boolean;
   /** Labels that worked here before. They came from a page, so they stay inside the untrusted block. */
   readonly hints?: readonly string[];
+  /** Goals that this whole page is about, found locally. */
+  readonly about?: readonly string[];
 }
 
 const LIMIT = { label: 80, record: 240, text: 300, controls: 120, records: 60, texts: 40, total: 24_000 } as const;
@@ -69,7 +71,7 @@ export async function buildSafeView(snap: Snapshot, opt: SafeViewOptions): Promi
     ...(c.kind === "select" ? { options: c.options.slice(0, 15).map((o) => clean(o, 40)) } : {}),
   }));
   const records = snap.records.slice(0, LIMIT.records).map((r) => ({
-    ref: r.ref, text: clean(r.text, LIMIT.record), matches: (opt.goals ?? []).filter((g) => mentions(r.text, g.resource)).map((g) => g.goalId),
+    ref: r.ref, plain: r.plain === true, text: clean(r.text, LIMIT.record), matches: (opt.goals ?? []).filter((g) => mentions(r.text, g.resource)).map((g) => g.goalId),
   }));
   const headings = snap.headings.slice(0, 10).map((h) => clean(h, LIMIT.label));
   const title = clean(snap.title, LIMIT.label);
@@ -80,8 +82,9 @@ export async function buildSafeView(snap: Snapshot, opt: SafeViewOptions): Promi
   const render = (withText: boolean): string => {
     const lines = [
       `title: ${title}`, ...headings.map((h) => `heading: ${h}`),
+      ...((opt.about ?? []).length > 0 ? [`page matches: ${JSON.stringify(opt.about)}`] : []),
       ...controls.map((c) => `control: ${JSON.stringify(c)}`),
-      ...records.map((r) => `record: ${JSON.stringify(quarantined || opt.hideText ? { ref: r.ref, matches: r.matches } : r)}`),
+      ...records.map((r) => `record: ${JSON.stringify(quarantined || opt.hideText || r.plain ? { ref: r.ref, matches: r.matches } : { ref: r.ref, text: r.text, matches: r.matches })}`),
       ...(quarantined ? [] : hints.map((h) => `learned next: ${h}`)),
       ...(snap.unsupported.length > 0 ? [`not readable: ${snap.unsupported.join(", ")}`] : []),
       ...(withText ? [...texts.filter(Boolean).map((t) => `text: ${t}`), ...files.map((f) => `file ${f.name}: ${f.text}`)] : []),
@@ -123,13 +126,13 @@ export interface PlannerInput {
 }
 
 /** An event's title, date and time are all masked. The model has to copy the name, so it gets a short one. */
-const EVENT_NAME = "calendar event";
+const SHORT: Readonly<Partial<Record<Goal["operation"], string>>> = { CREATE_EVENT: "calendar event", SUBMIT_LEAVE: "leave application" };
 
 /** The only constructor for planner input. Rejects anything not produced by `buildSafeView`. */
 export function plannerInput(view: SafeView, rest: Omit<PlannerInput, "page">, values: Readonly<Record<string, string>> = {}): PlannerInput {
   if (typeof view !== "object" || view === null || !issued.has(view)) throw new TypeError("planner input requires a view from buildSafeView");
   // The request can hold private data too. It is masked here, so no adapter can forget to do it.
-  const goals = rest.goals.map((g) => ({ ...g, resource: g.operation === "CREATE_EVENT" ? EVENT_NAME : maskForModel(g.resource, values), constraints: g.constraints.map((c) => maskForModel(c, values)), params: {} }));
+  const goals = rest.goals.map((g) => ({ ...g, resource: SHORT[g.operation] ?? maskForModel(g.resource, values), constraints: g.constraints.map((c) => maskForModel(c, values)), params: {} }));
   const feedback = rest.feedback.map((f) => maskForModel(f, values));
   for (const s of [...goals.flatMap((g) => [g.resource, ...g.constraints]), ...feedback, ...rest.valueRefs]) assertClean(s, []);
   return { ...rest, goals, feedback, page: view.promptSafeView };

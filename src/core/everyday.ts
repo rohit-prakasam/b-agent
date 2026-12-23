@@ -77,7 +77,7 @@ export function takeFreeText(input: string): FreeText {
 // ---- dates and times
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-const MONTH = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)`;
+export const MONTH = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)`;
 const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const two = (n: number): string => String(n).padStart(2, "0");
 const isoDay = (d: Date): string => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
@@ -85,16 +85,17 @@ const isoDay = (d: Date): string => `${d.getFullYear()}-${two(d.getMonth() + 1)}
 export interface When { readonly date: string | null; readonly time: string | null; readonly endTime: string | null; readonly rest: string; readonly question: string | null }
 
 /** Reads a date and time. Anything with two meanings becomes a question, never a guess. */
-export function readWhen(input: string, now: Date): When {
+export function readWhen(input: string, now: Date, anyDay = false): When {
   let rest = input, question: string | null = null, date: string | null = null, time: string | null = null, endTime: string | null = null;
   const cut = (r: RegExp): RegExpExecArray | null => { const m = r.exec(rest); if (m) rest = `${rest.slice(0, m.index)} ${rest.slice(m.index + m[0].length)}`; return m; };
   const day = (offset: number): string => isoDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset));
   const exact = (y: number | null, m: number, d: number): void => {
     let year = y ?? now.getFullYear();
     let x = new Date(year, m - 1, d);
-    if (y === null && isoDay(x) < day(0)) x = new Date(++year, m - 1, d);
+    // A site can have its own "today", so the nearest such day is meant.
+    if (y === null && isoDay(x) < day(anyDay ? -183 : 0)) x = new Date(++year, m - 1, d);
     if (x.getMonth() !== m - 1 || x.getDate() !== d) question = "That date does not exist. Which day is it?";
-    else if (isoDay(x) < day(0)) question = "That date has passed. Which day is it?";
+    else if (!anyDay && isoDay(x) < day(0)) question = "That date has passed. Which day is it?";
     else date = isoDay(x);
   };
   let m: RegExpExecArray | null;

@@ -43,6 +43,10 @@ export function decide(goals: ReadonlyMap<string, Goal>, proposal: Proposal, ctx
 }
 
 /** Payments are never performed by the apps. Only the PS-11 profile may pay the named fee. */
+export const profileFor = (url: string): "general" | "ps11" => {
+  // The address of the PS-11 student portal. There the user pays a named fee by pressing the button.
+  try { return /^\/r\/[0-9a-f]{16}(\/|$)/.test(new URL(url).pathname) ? "ps11" : "general"; } catch { return "general"; }
+};
 export function deniedByProfile(profile: "general" | "ps11", goal: Goal): boolean {
   return profile === "general" && goal.operation === "PAY_FEE";
 }

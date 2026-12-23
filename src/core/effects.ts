@@ -8,8 +8,8 @@ import { PAYMENT_OPERATIONS, SENDS_FORM, type ControlEffect, type ControlInfo, t
  * look more dangerous or fail to match. It can never grant permission.
  */
 const MATCH: Readonly<Partial<Record<Operation, RegExp>>> = {
-  REGISTER_COURSE: /\b(register|enrol+|add course|join)\b/i,
-  DROP_COURSE: /\b(drop|withdraw|unenrol+|unregister|remove)\b/i,
+  REGISTER_COURSE: /\b(register|enrol+|add course|join|confirm (my |the |your )?(registration|enrol+ment))\b/i,
+  DROP_COURSE: /\b(drop|withdraw|unenrol+|unregister|remove|confirm (my |the |your )?withdrawal)\b/i,
   PAY_FEE: /\bpay\b/i,
   SUBMIT_LEAVE: /\b(submit|apply|send|request)\b/i,
   REACH_PAYMENT: /\b(checkout|check out|proceed|continue|book|buy now|next)\b/i,
@@ -24,6 +24,7 @@ const MATCH: Readonly<Partial<Record<Operation, RegExp>>> = {
   // A plain "Cancel" usually closes something, so it never matches.
   CANCEL_SUBSCRIPTION: /\b(cancel (my |the |your )?([\w+]+ )?(subscription|membership|plan|(free )?trial|auto-?renew(al)?)|(confirm|finish|complete) cancell?ation|unsubscribe|end (my |the |your )?(subscription|membership)|turn off auto-?renew(al)?)\b/i,
 };
+export const labelFits = (goal: Goal, c: ControlInfo): boolean => MATCH[goal.operation]?.test(c.label) ?? false;
 /** Buttons that open an empty form for the task. They are not the final button, even if they sound like it. */
 const OPENS: Readonly<Partial<Record<Operation, RegExp>>> = {
   SEND_EMAIL: /^\W*(compose|new (e-?mail|mail|message))\W*$/i, OPEN_DRAFT: /^\W*(compose|new (e-?mail|mail|message))\W*$/i, CREATE_EVENT: /^\W*((new|create|add|schedule)( (a |an )?(new )?(event|meeting))?)\W*$/i,
@@ -107,7 +108,8 @@ export function bindEvidence(goal: Goal, c: ControlInfo, snap: Snapshot, origins
   if (!FORM_OPERATIONS.has(goal.operation)) {
     // The record must name this item and no sibling record may claim the same identity.
     const inRecord = record !== null && mentions(record.text, goal.resource);
-    const review = record === null && snap.headings.some((h) => mentions(h, goal.resource));
+    const named = action.pathname.split("/").some((p) => { try { return mentions(decodeURIComponent(p), goal.resource); } catch { return false; } });
+    const review = record === null && (named || snap.headings.some((h) => mentions(h, goal.resource)));
     // A service often does not name itself, so a single cancel button is left to the user.
     const only = goal.operation === "CANCEL_SUBSCRIPTION" && snap.controls.filter((x) => (x.kind === "button" || x.kind === "submit") && MATCH.CANCEL_SUBSCRIPTION?.test(x.label)).length === 1;
     if (!inRecord && !review) return (record !== null && !only ? wrong : l3)("The item next to this button is not the requested one");
@@ -129,18 +131,39 @@ export function bindEvidence(goal: Goal, c: ControlInfo, snap: Snapshot, origins
 
 // ---- facts from records
 
+const NOT_LEFT = /\b(total|taken|filled|capacity|registered)\b/i;
+/** What one "label: value" pair says. undefined: nothing. null: something that cannot be read. */
+function factOf(k: string, v: string): readonly [string, boolean | null] | undefined {
+  if (/\bprereq/i.test(k)) return ["prerequisite", /\b(not met|missing|unmet|incomplete)\b/i.test(v) ? false : /^\W*(none|nil|-|met|completed|satisfied|n\/a)\b|^\W*$/i.test(v) ? true : null];
+  if (/\bclash|conflict|overlap/i.test(k) || /\b(clash|conflict|overlap)/i.test(v)) return ["noClash", /^\W*(no|none|nil|not|free|clear|ok)\b|\b(does not|doesn't|without)\b|^\W*$/i.test(v) ? true : /\byes\b|\bwith\b|\b(clash|conflict|overlap)/i.test(v) ? false : null];
+  if (/\b(seats?|places|spots|vacanc\w*|availab\w*|remaining)\b/i.test(k) && !NOT_LEFT.test(k)) {
+    const n = /^\s*(\d+)/.exec(v);
+    return ["seats", /\b(full|none|closed)\b/i.test(v) ? false : n ? Number(n[1]) > 0 : /\bno\b/i.test(v) ? false : /\b(open|yes|available)\b/i.test(v) ? true : null];
+  }
+  if (/^\W*(status|state)\W*$/i.test(k) && /^\W*(full|closed)\W*$/i.test(v)) return ["seats", false];
+  return undefined;
+}
+
+/** True if this whole page is about the item, judged by its address, title and first heading. */
+export function pageAbout(snap: Snapshot, resource: string): boolean {
+  let path = "";
+  try { path = decodeURIComponent(new URL(snap.url).pathname); } catch { /* the title and heading still count */ }
+  return [path, snap.title, snap.headings[0] ?? ""].some((s) => mentions(s, resource));
+}
+
 export function prerequisites(goal: Goal, snap: Snapshot, record: RecordInfo | null): Record<string, boolean | null> {
   if (goal.operation !== "REGISTER_COURSE") return {};
-  const rec = record ?? snap.records.find((r) => mentions(r.text, goal.resource)) ?? null;
-  if (!rec) return {};
   const facts: Record<string, boolean | null> = {};
-  for (const [k, v] of Object.entries(rec.cells)) {
-    if (/\bseats?|vacanc|availab/i.test(k)) {
-      const n = /^\s*(\d+)/.exec(v);
-      facts["seats"] = n ? Number(n[1]) > 0 : /\b(full|none|closed|no)\b/i.test(v) ? false : /\b(open|yes|available)\b/i.test(v) ? true : null;
+  const add = (f: readonly [string, boolean | null] | undefined): void => { if (f && facts[f[0]] !== false) facts[f[0]] = f[1]; };
+  const rec = record ?? snap.records.find((r) => mentions(r.text, goal.resource)) ?? null;
+  for (const [k, v] of Object.entries(rec?.cells ?? {})) add(factOf(k, v));
+  if (pageAbout(snap, goal.resource)) {
+    for (const l of snap.lines ?? []) {
+      const at = l.indexOf(": "), f = at > 0 ? factOf(l.slice(0, at), l.slice(at + 2)) : undefined;
+      if (f && f[1] !== null) add(f);
+      // A warning such as "This elective clashes with CS136."
+      else if (/\b(this|it|you\w*)\b[^.]*\b(clash|conflict|overlap)(s|es)?\b/i.test(l) && !NOT_YET.test(l)) add(["noClash", false]);
     }
-    if (/\bprereq/i.test(k)) facts["prerequisite"] = /\b(not met|missing|unmet|incomplete)\b/i.test(v) ? false : /^\W*(none|nil|-|met|completed|satisfied|n\/a)\b|^\W*$/i.test(v) ? true : null;
-    if (/\bclash|conflict/i.test(k)) facts["noClash"] = /^\W*(no|none|nil|-)?\W*$/i.test(v) ? true : /\byes\b|\bwith\b/i.test(v) ? false : null;
   }
   return facts;
 }
@@ -195,7 +218,7 @@ export function verifyOutcome(goal: Goal, before: Snapshot | null, after: Snapsh
   const cancels = goal.operation === "CANCEL_SUBSCRIPTION";
   const re = cancels ? CANCELLED : APPLIED[goal.operation];
   // "Your subscription is cancelled" counts only as a new message, never as old page text.
-  const about = (before ? fresh : units(after)).filter((u) => mentions(u.text, goal.resource) || (cancels && before !== null && THIS_PLAN.test(u.text)));
+  const about = (before ? fresh : units(after)).filter((u) => (goal.operation === "UPDATE_PROFILE" && before !== null) || mentions(u.text, goal.resource) || (cancels && before !== null && THIS_PLAN.test(u.text)));
   // Structured records outrank messages: a banner can claim anything.
   const recs = after.records.filter((r) => mentions(r.text, goal.resource));
   const dropped = goal.operation === "DROP_COURSE";

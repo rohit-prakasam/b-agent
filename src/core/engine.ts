@@ -1,19 +1,20 @@
-import { answerFromList, answerFromPage } from "./answer.js";
+import { answerAbout, answerFromList, answerFromPage, obstacles, pageNamed, safe } from "./answer.js";
+import { isOpenChoice } from "./goals.js";
 import type { Planner } from "../llm/adapters.js";
 import { ModelError } from "../llm/adapters.js";
 import { PROMPT_VERSION } from "../llm/prompt.js";
 import type { PageReader, PerformResult } from "../page-reader/index.js";
 import { DEFAULT_LIMITS, type Limits } from "./config.js";
-import { fieldName, FORM_OPERATIONS, formFields, isNext, openChoices, type FieldInfo, type PageField } from "./fields.js";
+import { fieldName, FORM_OPERATIONS, formFields, isNext, openChoices, taskFieldName, type FieldInfo, type PageField } from "./fields.js";
 import { draftButton, learnedFields, learnedNext, locate, pathShape, Trace, type Catalog } from "./knowledge.js";
-import { bindEvidence, effectOf, opensForm, prerequisites, verifyOutcome, type Binding, type SiteAdapter } from "./effects.js";
+import { bindEvidence, effectOf, labelFits, opensForm, pageAbout, prerequisites, verifyOutcome, type Binding, type SiteAdapter } from "./effects.js";
 import { digest } from "./fingerprint.js";
 import { Journal, JournalError, type GoalOutcome, type RunRecord } from "./journal.js";
 import { buildSafeView, plannerInput, type AttachmentText, type PromptShield, type SafeView } from "./planner-input.js";
 import { decide, deniedByProfile } from "./policy.js";
 import { InvalidProposal, parseProposal } from "./schema.js";
 import { mentions } from "./text.js";
-import { isOneTime, PAYMENT_OPERATIONS, SENDS_FORM, type ControlInfo, type Goal, type PrivacyMode, type ProfileName, type Proposal, type Snapshot, type Status } from "./types.js";
+import { isOneTime, PAYMENT_OPERATIONS, SENDS_FORM, type ControlInfo, type Goal, type PrivacyMode, type ProfileName, type Proposal, type RecordInfo, type Snapshot, type Status } from "./types.js";
 import { checkUrl } from "./url.js";
 
 /** Page access supplied by each app. Every method may reject if the page is gone. */
@@ -27,6 +28,8 @@ export interface Driver {
   armPress(viewId: string, ref: string): Promise<boolean>;
   pressState(): Promise<ReturnType<PageReader["pressState"]>>;
   disarm(): Promise<void>;
+  /** Name of a file that the page's last link saved, or null. Asking clears it. Missing if the app cannot tell. */
+  downloaded?(): Promise<string | null>;
 }
 
 export interface ActionSummary {
@@ -99,9 +102,25 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.4.5", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.5.0", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
+
+/** Tasks where a link with the task's own words can lead to a page that asks for confirmation. */
+const LEADS: ReadonlySet<Goal["operation"]> = new Set<Goal["operation"]>(["REGISTER_COURSE", "DROP_COURSE", "PAY_FEE", "SUBMIT_LEAVE", "UPDATE_PROFILE", "READ", "DOWNLOAD"]);
+const CODES = /\b[A-Z]{2,5}[- ]?\d{3,4}[A-Z]?\b/gi;
+const codesIn = (s: string): string[] => [...new Set((s.match(CODES) ?? []).map((c) => c.toUpperCase().replace(/[- ]/g, "")))];
+const pageOf = (u: string): string => { try { const x = new URL(u); return `${x.origin}${x.pathname}${x.search}`; } catch { return ""; } };
+/** The one listed choice that means the user's word: "casual" for "Casual leave (CL)". */
+function optionFor(options: readonly string[], value: string): string {
+  const plain = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const same = options.filter((o) => plain(o) === plain(value));
+  const want = /^(sick|medical)$/i.test(value) ? ["sick", "medical"] : [plain(value)];
+  const part = options.filter((o) => want.some((w) => w !== "" && ` ${plain(o)} `.includes(` ${w} `)));
+  return same[0] ?? (part.length === 1 ? part[0] as string : value);
+}
+/** What was learned while looking for an item that fits an open request, such as "any elective without a clash". */
+interface Search { list: string; trying: string; readonly seen: Set<string>; readonly why: string[] }
 
 /** Which saved detail a field asks for. Used to stop a value going into the wrong field. */
 /** One-time values and the labels they may go into. */
@@ -131,6 +150,9 @@ export class Engine {
   private readonly values: Record<string, string>;
   /** One-time answers given in this task, as "goal name". */
   private readonly oneTime = new Set<string>();
+  /** Facts about a goal's item from every page that showed them. */
+  private readonly facts = new Map<string, Record<string, boolean | null>>();
+  private readonly searches = new Map<string, Search>();
   private catalogs = new Map<string, Catalog>();
   /** Goals whose whole form the user confirmed at the start. */
   private readonly confirmed = new Set<string>();
@@ -249,6 +271,53 @@ export class Engine {
     return snap;
   }
 
+  /**
+   * Finds an item for an open request. It only follows links that show something.
+   * The item becomes part of the goal, and the user still sees and presses the final button.
+   * "model" means that this page is no help, so the planner should go on.
+   */
+  private async search(run: RunRecord, goal: Goal, snap: Snapshot): Promise<"moved" | "model" | RunRecord> {
+    const s = this.searches.get(goal.goalId) ?? { list: "", trying: "", seen: new Set<string>(), why: [] };
+    this.searches.set(goal.goalId, s);
+    const as = (code: string): Goal => ({ ...goal, resource: code });
+    const take = async (code: string): Promise<RunRecord> => {
+      await this.d.journal.log(run.runId, "chosen", { item: code });
+      return this.d.journal.updateRun(run.runId, { goals: run.goals.map((g) => (g.goalId === goal.goalId ? as(code) : g)) });
+    };
+    const mustFit = /\b(clash|conflict|overlap|fits?|fitting|suits)/i.test(goal.resource);
+    const fits = (f: Record<string, boolean | null>, text: string): string => (f["seats"] === false ? "no seats left" : f["noClash"] === false ? "clashes with the timetable" : f["prerequisite"] === false ? "a prerequisite is missing"
+      : mustFit && f["noClash"] !== true ? "the site does not show whether it clashes" : goal.constraints.some((w) => !new RegExp(`\\b${/^(mon|tues|wednes|thurs|fri|satur|sun)days?$/i.test(w) ? w.slice(0, 3) : w}`, "i").test(text)) ? "does not match the request" : "");
+    if (s.trying && pageAbout(snap, s.trying)) {
+      const code = s.trying, bad = fits(prerequisites(as(code), snap, null), (snap.lines ?? []).join(" "));
+      s.trying = "";
+      if (bad === "") return take(code);
+      s.why.push(`${code}: ${bad}`);
+      const back = snap.controls.find((c) => c.kind === "link" && c.href !== null && pageOf(c.href) === s.list && c.enabled && c.reachable);
+      if (back) return await this.d.driver.perform(snap.viewId, back.ref, "click", null) === "done" ? "moved" : "model";
+      return "model";
+    }
+    const rows = new Map<string, ControlInfo>();
+    for (const c of snap.controls) {
+      if (c.kind !== "link" || !c.href || !c.enabled || pageOf(c.href) === pageOf(snap.url)) continue;
+      const row = snap.records.find((r) => r.ref === c.recordRef);
+      const code = [new URL(c.href).pathname, c.label, row?.heading ?? "", row?.text ?? ""].map(codesIn).find((x) => x.length > 0)?.[0];
+      if (code && !rows.has(code) && effectOf(c, as(code)) === "none") rows.set(code, c);
+    }
+    if (rows.size === 0) return "model";
+    s.list = pageOf(snap.url);
+    for (const [code, link] of rows) {
+      if (s.seen.has(code)) continue;
+      s.seen.add(code);
+      if (prerequisites(as(code), { ...snap, lines: [] }, null)["seats"] === false) { s.why.push(`${code}: no seats left`); continue; }
+      s.trying = code;
+      await this.d.journal.log(run.runId, "click", { target: "link" });
+      if (await this.d.driver.perform(snap.viewId, link.ref, "click", null) === "done") return "moved";
+      s.seen.delete(code); s.trying = "";
+      return "model";
+    }
+    return this.outcome(run, goal.goalId, { status: "NOT_DONE", reason: s.why.length > 0 ? "PREREQUISITE_FAILED" : "NOT_FOUND", evidence: s.why });
+  }
+
   private async loop(run: RunRecord, signal: AbortSignal): Promise<RunRecord> {
     const { journal, user, planner, driver } = this.d;
     const goals = new Map(run.goals.map((g) => [g.goalId, g]));
@@ -264,10 +333,14 @@ export class Engine {
     let turns = 0;
     let lastPath = "";
     let entered = false;
+    let moved = true;
     const asked = new Set<string>();
     const refusedValue = new Set<string>();
     const choicesShown = new Set<string>();
     const passed = new Set<string>();
+    /** Fields that already hold what the user stated, although the page had filled them in before. */
+    const stated = new Set<string>();
+    const visits = new Map<string, number>();
 
     for (;;) {
       if (++turns > this.limits.steps * 8) throw new Stopped("STEP_LIMIT");
@@ -316,10 +389,37 @@ export class Engine {
         run = await this.outcome(run, first.goalId, { status: "DONE", reason: "FOUND", evidence: answer });
         continue;
       }
+      if (isOpenChoice(first)) {
+        const r = await this.search(run, first, snap);
+        if (typeof r === "object") { run = r; run.goals.forEach((g) => goals.set(g.goalId, g)); continue; }
+        if (r === "moved") { await this.changed(run, snap, signal); continue; }
+      }
+      const visit = `${first.goalId} ${pageOf(snap.url)}`;
+      if (moved) { moved = false; visits.set(visit, (visits.get(visit) ?? 0) + 1); }
+      // The planner came back to a page that already has the answer.
+      const topic = first.operation === "READ" || (first.operation === "DOWNLOAD" && snap.controls.some((c) => c.kind === "link" && labelFits(first, c))) ? answerAbout(snap, first.resource) : [];
+      if (first.operation === "READ" && topic.length > 0 && (visits.get(visit) ?? 0) > 1) {
+        run = await this.outcome(run, first.goalId, { status: "DONE", reason: "FOUND", evidence: topic });
+        continue;
+      }
+      if (first.operation === "DOWNLOAD" && pageNamed(snap, first.resource) && !snap.controls.some((c) => labelFits(first, c) && pageOf(c.href ?? "") !== pageOf(snap.url) && c.recordRef === null) && obstacles(snap).length > 0) {
+        run = await this.outcome(run, first.goalId, { status: "NOT_DONE", reason: "PREREQUISITE_FAILED", evidence: obstacles(snap) });
+        continue;
+      }
+      if (first.operation === "REGISTER_COURSE") {
+        const item = snap.records.filter((r) => mentions(r.text, first.resource));
+        const seen = { ...this.facts.get(first.goalId), ...prerequisites(first, snap, item.length === 1 ? item[0] as RecordInfo : null) };
+        this.facts.set(first.goalId, seen);
+        if (pageAbout(snap, first.resource) && Object.values(seen).includes(false) && verifyOutcome(first, null, snap).state !== "APPLIED") {
+          const said = safe((snap.lines ?? []).filter((l) => /\b(clash|conflict|overlap|seats?|full|vacanc|prereq|status)/i.test(l)), 4);
+          run = await this.outcome(run, first.goalId, { status: "NOT_DONE", reason: "PREREQUISITE_FAILED", evidence: said });
+          continue;
+        }
+      }
       const fields = formFields(first, snap);
       const cat = this.catalogs.get(first.goalId) ?? null;
       const page = cat ? locate(cat, snap, fields) : null;
-      const view: SafeView = await buildSafeView(snap, { mode: run.privacyMode, known, hideText: entered, hints: cat?.action.filter((a) => a.page === page).map((a) => a.label) ?? [], goals: open, shield: this.d.shield ?? null, attachments: this.d.attachments?.() ?? [] });
+      const view: SafeView = await buildSafeView(snap, { mode: run.privacyMode, known, hideText: entered, hints: cat?.action.filter((a) => a.page === page).map((a) => a.label) ?? [], goals: open, about: topic.length > 0 ? [first.goalId] : [], shield: this.d.shield ?? null, attachments: this.d.attachments?.() ?? [] });
       if (view.withheld.length > 0) {
         user.notices(view.withheld);
         await journal.log(run.runId, "ignore", { count: view.withheld.length, flags: view.injectionFlags.join(",") });
@@ -331,19 +431,23 @@ export class Engine {
       const valueRefs = [
         ...Object.keys(this.values).filter((k) => this.value(first, k)).map((k) => `profile.${k}`),
         ...new Set(open.flatMap((g) => Object.keys(g.params).map((k) => `goal.${k}`))),
-      ];
+        // A value that is already in its field is not offered again.
+      ].filter((v) => !fields.some((f) => f.control.filled && `goal.${f.name}` === v && stated.has(`${first.goalId} ${path} ${f.name}`)));
       const here = new URL(snap.url).origin;
       const pageKey = `${path} ${snap.headings.join("|")} ${fields.map((f) => f.name).join()}`;
       let local: { proposal: Proposal; field: PageField } | null = null;
       if (!view.quarantined) {
         const has = (f: PageField): boolean => Boolean(first.params[f.name] ?? this.value(first, f.name));
-        const missing = fields.filter((f) => !f.control.filled && !has(f) && !asked.has(f.name) && (f.required || first.operation !== "REACH_PAYMENT"));
+        const key = (f: PageField): string => `${first.goalId} ${path} ${f.name}`;
+        // A list always shows some choice. For a leave type that is not the user's answer.
+        const preset = (f: PageField): boolean => first.operation === "SUBMIT_LEAVE" && f.kind === "select" && !stated.has(key(f));
+        const missing = !FORM_OPERATIONS.has(first.operation) ? [] : fields.filter((f) => (!f.control.filled || preset(f)) && !has(f) && !asked.has(f.name) && (f.required || first.operation !== "REACH_PAYMENT"));
         if (missing.length > 0) {
           missing.forEach((f) => asked.add(f.name));
           await waiting(this.askDetails(run, first, here, missing.map((f) => ({ ...f, page: snap.headings[0] ?? "" })), false, 1, signal));
           continue;
         }
-        const todo = fields.find((f) => !f.control.filled && has(f) && f.control.reachable && !feedback.some((x) => x.startsWith(`${f.control.ref} `)));
+        const todo = fields.find((f) => (!f.control.filled || preset(f) || (Boolean(first.params[f.name]) && !stated.has(key(f)))) && has(f) && f.control.reachable && !feedback.some((x) => x.startsWith(`${f.control.ref} `)));
         if (todo) {
           local = { field: todo, proposal: { goalId: first.goalId, step: todo.kind === "select" ? "choose" : "fill", operation: first.operation, resource: first.resource, controlRef: todo.control.ref, valueRef: `${first.params[todo.name] ? "goal" : "profile"}.${todo.name}`, evidenceRefs: [], viewId: snap.viewId } };
         } else if (FORM_OPERATIONS.has(first.operation) && fields.length > 0 || openChoices(snap).length > 0 && FORM_OPERATIONS.has(first.operation)) {
@@ -403,6 +507,13 @@ export class Engine {
         continue;
       }
       const control = snap.controls.find((c) => c.ref === proposal.controlRef) as ControlInfo;
+      if (control.kind === "link" && control.href && pageOf(control.href) === pageOf(snap.url)) {
+        feedback.push(`${control.ref} is the page that is already open`);
+        if (feedback.length > 8) throw new Stopped("NO_PROGRESS");
+        continue;
+      }
+      const leads = control.kind === "link" && LEADS.has(goal.operation) && /^https?:/i.test(control.href ?? "");
+      if (leads && proposal.step === "act") proposal = { ...proposal, step: "open" };
       // A planner may call "Next" the final action. It is not, so the result must not be judged by it.
       if (proposal.step === "act" && FORM_OPERATIONS.has(goal.operation) && (isNext(control) || opensForm(goal, control, fields.length > 0))) proposal = { ...proposal, step: "open" };
       // A filled form is finished with its own button. A link would leave the page and lose the answers.
@@ -413,8 +524,22 @@ export class Engine {
         continue;
       }
       const isField = control.kind === "text" || control.kind === "select";
-      const value = this.resolve(goal, proposal.valueRef);
-      const effect = !view.quarantined && draftButton(this.d.adapters ?? [], control, snap) ? "reversible" as const : opensForm(goal, control, fields.length > 0) ? "unknown" as const : effectOf(control, goal);
+      if (isField && control.filled && stated.has(`${goal.goalId} ${path} ${taskFieldName(goal, control)}`)) {
+        feedback.push(`${control.ref} already holds this value`);
+        if (feedback.length > 8) throw new Stopped("NO_PROGRESS");
+        continue;
+      }
+      const plainValue = this.resolve(goal, proposal.valueRef);
+      const value = plainValue !== null && control.kind === "select" ? optionFor(control.options, plainValue) : plainValue;
+      let effect = !view.quarantined && draftButton(this.d.adapters ?? [], control, snap) ? "reversible" as const : opensForm(goal, control, fields.length > 0) ? "unknown" as const : effectOf(control, goal);
+      if (leads && (effect === "consequential" || effect === "unknown") && labelFits(goal, control)) {
+        const other = codesIn(`${new URL(control.href as string).pathname} ${snap.records.find((r) => r.ref === control.recordRef)?.text ?? ""}`);
+        effect = other.length > 0 && !other.some((x) => mentions(x, goal.resource)) ? "forbidden" : "unknown";
+        if ((await journal.unresolved({ effectKey: effectKey(new URL(snap.url).origin, goal) })).length > 0) {
+          run = await this.outcome(run, goal.goalId, { status: "UNKNOWN", reason: "PENDING_EFFECT", evidence: [] });
+          continue;
+        }
+      }
       const bind = proposal.step === "act" ? bindEvidence(goal, control, snap, run.origins, this.d.adapters) : null;
       const origin = new URL(snap.url).origin;
       const linkOk = control.kind !== "link" || !control.href || !/^https?:/i.test(control.href) || checkUrl(control.href, { approved: run.origins, exempt: this.d.exemptOrigins ?? [] }).ok;
@@ -428,7 +553,7 @@ export class Engine {
         evidence: bind?.evidence ?? "L3",
         // A step that does not fit its control is treated as an effect mismatch, not guessed around.
         controlEffect: !control.enabled || !control.reachable || bind?.mismatch === true ? "forbidden" : effect,
-        prerequisites: bind ? prerequisites(goal, snap, bind.record) : {},
+        prerequisites: bind ? { ...this.facts.get(goal.goalId), ...prerequisites(goal, snap, bind.record) } : {},
         deniedByProfile: deniedByProfile(run.profile, goal),
         releaseNeeded: proposal.step !== "act" && (proposal.valueRef?.startsWith("profile.") ?? false),
         releaseGranted: this.released.has(releaseKey),
@@ -471,7 +596,7 @@ export class Engine {
             } else refuse(`control is ${r}`);
             break;
           }
-          if (isField) entered = true;
+          if (isField) { entered = true; stated.add(`${goal.goalId} ${path} ${taskFieldName(goal, control)}`); } else moved = true;
           await journal.log(run.runId, isField ? "fill" : "click", isField ? { target: fieldName(control), value: null } : { target: control.kind });
           if (!isField) {
             if (isNext(control) && passed.has(pageKey) && choicesShown.has(pageKey)) throw new Stopped("NO_PROGRESS");
@@ -480,6 +605,7 @@ export class Engine {
           }
           if (!isField && proposal.step !== "act" && isNext(control)) await this.changed(run, snap, signal);
           else await this.sleep(isField ? 50 : 500, signal);
+          if (control.kind === "link" && goal.operation === "DOWNLOAD" && labelFits(goal, control) && (topic.length > 0 || pageNamed(snap, goal.resource) || mentions(control.label, goal.resource))) run = await this.saved(run, goal, snap, signal);
           if (proposal.step === "act") run = await this.verifyLight(run, goal, snap, signal);
           break;
         }
@@ -488,6 +614,7 @@ export class Engine {
           const b = bind ?? { evidence: "L3" as const, record: null, why: "The effect of this button is not known", mismatch: false };
           run = await waiting(this.consequential(run, goal, control, snap, b, view.quarantined, decision.verdict === "HAND_OFF", proposal.step === "act", signal));
           if (isNext(control)) passed.add(pageKey);
+          moved = true;
           break;
         }
       }
@@ -515,13 +642,30 @@ export class Engine {
     }
   }
 
+  /** Waits for the file of a download link. If a page opened instead, the task goes on there. */
+  private async saved(run: RunRecord, goal: Goal, before: Snapshot, signal: AbortSignal): Promise<RunRecord> {
+    const until = this.now() + this.limits.settleMs;
+    while (this.now() < until) {
+      const name = await this.d.driver.downloaded?.();
+      if (name) {
+        await this.d.journal.log(run.runId, "verify", { operation: goal.operation, result: "VERIFIED" });
+        return this.outcome(run, goal.goalId, { status: "DONE", reason: "VERIFIED", evidence: [`Saved file: ${name}`] });
+      }
+      if (pageOf((await this.observe(run)).url) !== pageOf(before.url)) return run;
+      if (!this.d.driver.downloaded) break;
+      await this.sleep(500, signal);
+    }
+    return this.outcome(run, goal.goalId, { status: "UNKNOWN", reason: "CHECK_YOURSELF", evidence: [] });
+  }
+
   /** "Finish" is a claim. It counts only when trusted code finds the evidence. */
   private async finish(run: RunRecord, goal: Goal, p: Proposal, snap: Snapshot): Promise<RunRecord> {
     if (goal.operation === "READ") {
       const recs = snap.records.filter((r) => p.evidenceRefs.includes(r.ref));
       const about = recs.filter((r) => mentions(r.text, goal.resource) || goal.resource.split(/\s+/).filter((w) => w.length > 3).some((w) => mentions(r.text, w)));
       // The model may name the wrong lines, or none. The page is then searched for the item itself.
-      const found = about.length > 0 ? about.slice(0, 5).map((r) => r.text) : answerFromList(snap, goal.resource);
+      const topic = answerAbout(snap, goal.resource);
+      const found = topic.length > 0 && about.length < 2 ? topic : about.length > 0 ? about.slice(0, 5).map((r) => r.text) : answerFromList(snap, goal.resource);
       return this.outcome(run, goal.goalId, found.length > 0
         ? { status: "DONE", reason: "FOUND", evidence: found }
         : { status: "NOT_DONE", reason: "NOT_FOUND", evidence: [] });
@@ -529,7 +673,7 @@ export class Engine {
     const v = verifyOutcome(goal, null, snap);
     return this.outcome(run, goal.goalId, v.state === "APPLIED" && !SENDS_FORM.has(goal.operation)
       ? { status: "DONE", reason: "ALREADY_DONE", evidence: v.evidence }
-      : { status: "NOT_DONE", reason: "NO_EVIDENCE", evidence: [] });
+      : { status: "NOT_DONE", reason: "NO_EVIDENCE", evidence: obstacles(snap) });
   }
 
   /** Result of an allowed, reversible act such as adding to a cart. */
@@ -569,6 +713,11 @@ export class Engine {
       if (!quarantined) this.trace.did(c, isNext(c) ? "next" : "open", "user", this.known(run));
       await journal.log(run.runId, "click", { target: c.kind, by: "user" });
       await this.changed(run, snap, signal);
+      if (c.kind === "link" && labelFits(goal, c)) {
+        // Such a link should only lead to a confirmation page. If it did more, the site says so now.
+        const v = verifyOutcome(goal, snap, await this.observe(run));
+        if (v.state === "APPLIED") return this.outcome(run, goal.goalId, { status: "DONE", reason: "VERIFIED", evidence: v.evidence });
+      }
       return run;
     }
     if (!quarantined) this.trace.did(c, "final", userPress ? "user" : "agent", this.known(run));

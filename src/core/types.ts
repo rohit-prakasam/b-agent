@@ -26,7 +26,7 @@ export const SENDS_FORM: ReadonlySet<Operation> = new Set<Operation>(["SUBMIT_FO
 const REUSABLE = /^(fullName|firstName|lastName|email|phone|address|city|pinCode|dateOfBirth|consumerNumber|customerId|vehicleNumber)$/;
 /** An email text, a meeting date or an amount belongs to one task. It is never saved or used again. */
 export const isOneTime = (op: Operation, name: string): boolean =>
-  (op === "SEND_EMAIL" || op === "OPEN_DRAFT" || op === "CREATE_EVENT" || op === "OPEN_TICKET" || op === "PAY_BILL") && !REUSABLE.test(name);
+  (op === "SEND_EMAIL" || op === "OPEN_DRAFT" || op === "CREATE_EVENT" || op === "OPEN_TICKET" || op === "PAY_BILL" || op === "SUBMIT_LEAVE") && !REUSABLE.test(name);
 
 /**
  * What the planner wants to do next.
@@ -143,6 +143,8 @@ export interface RecordInfo {
   readonly heading: string;
   readonly text: string;
   readonly cells: Readonly<Record<string, string>>;
+  /** A plain box, not a marked-up list entry. Its text stays on this device. */
+  readonly plain?: boolean;
 }
 
 export interface PageSignals {

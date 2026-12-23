@@ -113,7 +113,8 @@ export function createPageReader(doc: Document = document): PageReader {
     });
   }
   function reachable(el: HTMLElement): boolean {
-    const r = el.getBoundingClientRect();
+    // Text that wraps has one box for each line. The centre of all of them can lie between the lines.
+    const r = Array.from(el.getClientRects()).sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? el.getBoundingClientRect();
     const x = r.left + r.width / 2, y = r.top + r.height / 2;
     // Off-screen parts are scrolled into view before use and tested again.
     if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return true;
@@ -268,8 +269,19 @@ export function createPageReader(doc: Document = document): PageReader {
     }
     let otp = false, payment = false, captcha = false, secret = false;
 
+    /** A plain box that repeats next to boxes of the same kind, such as a card for each course. Used for links only. */
+    const boxOf = (el: Element): Element | null => {
+      for (let b = el.parentElement; b && b !== doc.body && !b.matches("main,form,nav,header,footer"); b = b.parentElement) {
+        if (!/^(DIV|SECTION)$/.test(b.tagName) || b.closest("nav,header,footer") || b.querySelector("input:not([type=hidden]),select,textarea")) continue;
+        const box = b, first = box.firstElementChild?.tagName;
+        const alike = Array.from(box.parentElement?.children ?? []).filter((x) => x !== box && x.tagName === box.tagName && x.className === box.className && x.firstElementChild?.tagName === first && x.childElementCount > 1);
+        const links = Array.from(box.querySelectorAll("a,button")).reduce((n, x) => n + cut(x.textContent, 400).length, 0);
+        if (alike.length > 0 && box.childElementCount > 1 && cut(box.textContent, 400).length > links + 3) return box;
+      }
+      return null;
+    };
     const refRecord = (el: Element): string | null => {
-      const r = el.closest(RECORD);
+      const r = el.closest(RECORD) ?? (el.tagName === "A" ? boxOf(el) : null);
       if (!r || !visible(r)) return null;
       let ref = recRef.get(r);
       if (!ref) {
@@ -284,7 +296,7 @@ export function createPageReader(doc: Document = document): PageReader {
           r.querySelectorAll("dt").forEach((dt) => { const dd = dt.nextElementSibling; if (dd?.tagName === "DD") cells[shownText(dt, 40)] = shownText(dd, 120); });
         }
         const h = r.querySelector("h1,h2,h3,h4,h5,h6,[role=heading]");
-        records.push({ ref, heading: h ? shownText(h, 120) : "", text: shownText(r, 400), cells });
+        records.push({ ref, heading: h ? shownText(h, 120) : "", text: shownText(r, 400), cells, ...(r.matches(RECORD) ? {} : { plain: true }) });
       }
       return ref;
     };

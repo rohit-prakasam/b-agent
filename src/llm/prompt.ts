@@ -1,6 +1,6 @@
 import type { PlannerInput } from "../core/planner-input.js";
 
-export const PROMPT_VERSION = "3";
+export const PROMPT_VERSION = "4";
 
 export const SYSTEM_PROMPT = `You choose the next single step for a web task. You propose; separate code decides whether it runs.
 
@@ -11,6 +11,9 @@ Rules:
 - Use a controlRef only from the "control" lines, and only when "enabled" is true.
 - Steps: "open" follows a link or a button that only shows something. "choose" selects an option, checkbox or list value. "fill" puts a value in a field. "act" presses the control that performs the goal itself. "finish" says the goal is complete, or that its answer is in the records listed in evidenceRefs.
 - A record's "matches" lists the goals whose item it names. Press only controls whose "in" is a matching record, when there is one.
+- A "page matches" line lists goals that this whole page is about. For a READ goal in it, "finish". For a DOWNLOAD goal in it, "act" on the download link.
+- A page can say that something is not possible. If no control on it helps, "finish".
+- A link such as Register can lead to a page that asks for confirmation. "open" the link, then "act" on the button of that page.
 - For "fill", and for "choose" on a select list, set valueRef to one of the available value names. Never write a value. For all other steps set valueRef to null.
 - For "finish", set controlRef to null and list the record refs that prove it in evidenceRefs.
 - On a form with several pages, use "open" for a button such as Next or Continue. Use "act" only for the final button.

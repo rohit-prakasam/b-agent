@@ -46,6 +46,10 @@ const ALIASES: Readonly<Partial<Record<Operation, readonly (readonly [RegExp, st
     [/^(end time|until|ends?( at)?)$/, "endTime"], [/^((add |invite )?(guests?|attendees|participants|invitees|people)( e-?mails?)?|invite)$/, "guests"],
   ],
   OPEN_TICKET: [[/^((issue |ticket |complaint )?(subject|title|summary))$/, "subject"], [/^(message|details|((issue|problem|complaint|ticket) )?(description|details)|issue|problem|complaint|describe .*|(what is|whats) (your|the) (issue|problem))$/, "description"]],
+  SUBMIT_LEAVE: [
+    [/^((leave )?(type|category|kind)( of leave)?|leave)$/, "leaveType"], [/^((leave )?(from|start|begin)\w*( (date|day|on))?|(date|day) from|first day)$/, "fromDate"],
+    [/^((leave )?(to|end|until|till)\w*( (date|day|on))?|(date|day) to|last day)$/, "toDate"], [/^((leave )?(reason|purpose|remarks?|note)( for (the )?leave)?)$/, "reason"],
+  ],
   PAY_BILL: [[/^((recharge|bill|top ?up|payment) )?amount$/, "amount"], [/^(ca|consumer|service connection) (number|no|id)$/, "consumerNumber"], [/^(customer|subscriber|smart ?card) (number|no|id)$/, "customerId"], [/^(vehicle|car|vehicle registration) (number|no)$/, "vehicleNumber"]],
 };
 /** Name of a field within a task. */
@@ -76,14 +80,14 @@ const ASIDE = /\b(search|newsletter|subscribe|coupon|promo)\b/i;
 
 /** Fields of the page's main form, or an empty list if the page has no form for this goal. */
 export function formFields(goal: Goal, snap: Snapshot): PageField[] {
-  if (!FORM_OPERATIONS.has(goal.operation)) return [];
+  if (!FORM_OPERATIONS.has(goal.operation) && goal.operation !== "UPDATE_PROFILE") return [];
   const groups = new Map<string, ControlInfo[]>();
   for (const c of snap.controls) {
     if ((c.kind !== "text" && c.kind !== "select") || isForbiddenField(c) || !c.enabled) continue;
     groups.set(group(c), [...(groups.get(group(c)) ?? []), c]);
   }
   const best = [...groups.values()]
-    .filter((g) => !g.some((c) => ASIDE.test(`${c.label} ${c.name}`)) && (g.some((c) => c.required) || (g.length > 1 && goal.operation !== "REACH_PAYMENT")))
+    .filter((g) => !g.some((c) => ASIDE.test(`${c.label} ${c.name}`)) && (g.some((c) => c.required || Object.hasOwn(goal.params, taskFieldName(goal, c))) || (g.length > 1 && goal.operation !== "REACH_PAYMENT")))
     .sort((a, b) => b.length - a.length)[0] ?? [];
   const seen = new Set<string>();
   return best.flatMap((control) => {
