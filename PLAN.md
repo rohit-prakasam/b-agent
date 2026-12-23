@@ -12,8 +12,8 @@ This file has two parts. Part 1 applies to all three repositories. Part 2 is the
 
 ## Where the code stands
 
-- The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.3.
-- 333 unit tests and 39 browser tests pass. Two real models passed the main tasks. All of this used our own demo portal.
+- The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.4.
+- 335 unit tests and 39 browser tests pass. Two real models passed the main tasks. All of this used our own demo portal.
 - No task has been completed on a real website by this code. The demo portal is a test tool and never counts as proof for a scenario.
 - The PII service is not connected yet. See [Hiding personal information](#hiding-personal-information).
 

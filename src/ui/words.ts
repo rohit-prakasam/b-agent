@@ -20,7 +20,7 @@ const REASON: Record<string, string> = {
   STOPPED: "You stopped the task.", USER_STOPPED: "You stopped the task.", STEP_LIMIT: "The step limit was reached.", TIME_LIMIT: "The time limit was reached.", TOKEN_LIMIT: "The model usage limit was reached.",
   NO_PROGRESS: "The assistant could not find a safe next step.", LEFT_APPROVED_SITE: "The page moved to a site you have not approved.", NO_SITE_ACCESS: "The assistant has no access to this site.", TAB_CLOSED: "The tab was closed.",
   PAGE_KEEPS_CHANGING: "The page keeps changing.", PAGE_NOT_READABLE: "This page cannot be read.", MODEL_AUTH: "The model provider rejected the key.", MODEL_RATE_LIMIT: "The model provider is limiting requests. Try later.",
-  MODEL_NETWORK: "The model provider could not be reached.", MODEL_TIMEOUT: "The model took too long.", MODEL_REFUSED: "The model declined this request.", MODEL_TRUNCATED: "The model's answer was cut off.",
+  MODEL_NETWORK: "The model provider could not be reached.", MODEL_TIMEOUT: "The model took too long, twice. Nothing was sent. Try again or choose a faster model.", MODEL_REFUSED: "The model declined this request.", MODEL_TRUNCATED: "The model's answer was cut off.",
   MODEL_BAD_OUTPUT: "The model did not give a usable answer.", MODEL_REJECTED: "The provider rejected the request. Check the model name.", MODEL_UNAVAILABLE: "The model provider is unavailable.", PREREQUISITE_UNKNOWN: "The page does not show whether the requirements are met.",
 };
 export const reasonText = (r: string): string => REASON[r] ?? (r ? "Something went wrong. Nothing will be repeated." : "");

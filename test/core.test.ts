@@ -158,6 +158,27 @@ describe("model adapters", () => {
     const hang: A.FetchLike = (_u, i) => new Promise((_ok, no) => i.signal!.addEventListener("abort", () => no(new Error("abort"))));
     await expect(A.createPlanner(cfg("openai"), { fetch: hang, timeoutMs: 10 }).propose(input, never)).rejects.toMatchObject({ code: "TIMEOUT" });
   });
+  it("asks once more after a timeout or an overload, never after the user stops", async () => {
+    let n = 0;
+    const slow: A.FetchLike = (_u, i) => (n++ === 0 ? new Promise((_ok, no) => i.signal!.addEventListener("abort", () => no(new Error("abort")))) : Promise.resolve(Response.json(replies.gemini)));
+    expect((await A.createPlanner(cfg("gemini"), { fetch: slow, timeoutMs: 20, waitMs: 1 }).propose(input, never)).output).toEqual(prop); expect(n).toBe(2);
+    n = 0; const busy: A.FetchLike = async () => { n++; return new Response("", { status: 503 }); };
+    await expect(A.createPlanner(cfg("gemini"), { fetch: busy, waitMs: 1 }).propose(input, never)).rejects.toMatchObject({ code: "UNAVAILABLE" }); expect(n).toBe(2);
+    n = 0; const stop = new AbortController(); const wait: A.FetchLike = (_u, i) => { n++; return new Promise((_ok, no) => { i.signal!.addEventListener("abort", () => no(new Error("abort"))); stop.abort(); }); };
+    await expect(A.createPlanner(cfg("gemini"), { fetch: wait, waitMs: 1 }).propose(input, stop.signal)).rejects.toThrow(); expect(n).toBe(1);
+  });
+  it("keeps Gemini's thinking short and drops settings that a model refuses", async () => {
+    const bodies: { generationConfig: Record<string, unknown> }[] = [];
+    const strict = (allowed: number): A.FetchLike => async (_u, i) => { bodies.push(JSON.parse(i.body as string)); return bodies.length <= allowed ? new Response("", { status: 400 }) : Response.json(replies.gemini); };
+    const gemini = (model: string, allowed: number) => { bodies.length = 0; return A.createPlanner({ provider: "gemini", model, apiKey: "KEY" }, { fetch: strict(allowed), waitMs: 1 }); };
+    await gemini("gemini-4-hydrogen", 0).propose(input, never);
+    expect(bodies[0]!.generationConfig).toMatchObject({ thinkingConfig: { thinkingLevel: "LOW" }, responseMimeType: "application/json", responseJsonSchema: { type: "object" } });
+    await gemini("gemini-2.5-flash", 0).propose(input, never); expect(bodies[0]!.generationConfig).not.toHaveProperty("thinkingConfig");
+    const p = gemini("gemini-4-hydrogen", 2); await p.propose(input, never); await p.propose(input, never);
+    expect(bodies.map((b) => Object.keys(b.generationConfig).length)).toEqual([3, 2, 1, 1]);
+    bodies.length = 0; await expect(A.testModel({ provider: "gemini", model: "gemini-4-hydrogen", apiKey: "KEY" }, { fetch: strict(1) })).rejects.toMatchObject({ code: "BAD_OUTPUT" });
+    expect(bodies.map((b) => b.generationConfig)).toEqual([{ thinkingConfig: { thinkingLevel: "LOW" } }, {}]);
+  });
   it("accepts only safe custom addresses", () => {
     const base = (baseUrl: string) => () => A.providerBase({ provider: "compatible", model: "m", apiKey: "", baseUrl });
     expect(base("http://localhost:11434/v1")()).toBe("http://localhost:11434/v1");

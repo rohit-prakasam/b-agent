@@ -1,3 +1,4 @@
+import { DEFAULT_LIMITS } from "../core/config.js";
 import { proposalSchema } from "../core/schema.js";
 import type { PlannerInput } from "../core/planner-input.js";
 import { checkUrl } from "../core/url.js";
@@ -63,7 +64,11 @@ interface Shape {
   read(json: Record<string, unknown>): { text: string; tokens: number };
 }
 
-function shape(c: ModelConfig, system: string, user: string, schema: object | null): Shape {
+/** Gemini 3 and later think at a high level unless told otherwise, which can take minutes for one small step. */
+const thinks = (model: string): boolean => /^(models\/)?gemini-([3-9]|\d{2,})\b/i.test(model);
+
+/** `plain` leaves out optional Gemini settings that this model refused: 1 the answer format, 2 also the thinking level. */
+function shape(c: ModelConfig, system: string, user: string, schema: object | null, plain: number): Shape {
   const base = providerBase(c);
   if (c.provider === "anthropic") {
     return {
@@ -90,7 +95,10 @@ function shape(c: ModelConfig, system: string, user: string, schema: object | nu
       headers: { "x-goog-api-key": c.apiKey },
       body: {
         systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: user }] }],
-        ...(schema ? { generationConfig: { responseMimeType: "application/json" } } : {}),
+        generationConfig: {
+          ...(schema ? { responseMimeType: "application/json", ...(plain < 1 ? { responseJsonSchema: schema } : {}) } : {}),
+          ...(plain < 2 && thinks(c.model) ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+        },
       },
       read(j) {
         const cand = rec(arr(j["candidates"])[0]);
@@ -120,9 +128,9 @@ function shape(c: ModelConfig, system: string, user: string, schema: object | nu
   };
 }
 
-async function call(c: ModelConfig, system: string, user: string, schema: object | null, doFetch: FetchLike, signal: AbortSignal, timeoutMs: number): Promise<{ text: string; tokens: number }> {
+async function call(c: ModelConfig, system: string, user: string, schema: object | null, doFetch: FetchLike, signal: AbortSignal, timeoutMs: number, plain = 0): Promise<{ text: string; tokens: number }> {
   if (!c.model) throw new ModelError("REJECTED");
-  const s = shape(c, system, user, schema);
+  const s = shape(c, system, user, schema, plain);
   const ctl = new AbortController();
   let timedOut = false;
   const stop = (): void => ctl.abort();
@@ -164,16 +172,21 @@ const pause = (ms: number, signal: AbortSignal): Promise<void> => new Promise((o
 
 export function createPlanner(c: ModelConfig, opt: { fetch?: FetchLike; timeoutMs?: number; waitMs?: number } = {}): Planner {
   const doFetch: FetchLike = opt.fetch ?? ((u, i) => fetch(u, i));
+  /** Kept for the whole task, so a refused setting costs one request only. */
+  let plain = 0;
   return {
     name: `${c.provider}/${c.model}`,
     async propose(input, signal) {
+      let slow = 0;
       for (let tries = 0; ; tries++) {
         try {
-          const r = await call(c, SYSTEM_PROMPT, userPrompt(input), proposalSchema(input), doFetch, signal, opt.timeoutMs ?? 60_000);
+          const r = await call(c, SYSTEM_PROMPT, userPrompt(input), proposalSchema(input), doFetch, signal, opt.timeoutMs ?? DEFAULT_LIMITS.modelTimeoutMs, plain);
           return { output: parseJsonObject(r.text), tokens: r.tokens };
         } catch (e) {
           // Some providers answer 400 when the model's own output broke the schema. The next try is usually fine.
-          if (e instanceof ModelError && e.code === "REJECTED" && e.status === 400 && tries < 2) { await pause(Math.min(opt.waitMs ?? 300, 300), signal); continue; }
+          if (e instanceof ModelError && e.code === "REJECTED" && e.status === 400 && tries < 2) { plain++; await pause(Math.min(opt.waitMs ?? 300, 300), signal); continue; }
+          // A slow or overloaded provider often answers the second time. A proposal has no effect, so asking again is safe.
+          if (e instanceof ModelError && (e.code === "TIMEOUT" || e.code === "UNAVAILABLE") && slow++ < 1) { await pause(opt.waitMs ?? 1000, signal); continue; }
           // A proposal has no effect, so asking again after a short limit is safe. A long limit is reported.
           const ms = e instanceof ModelError && e.code === "RATE_LIMIT" ? e.retryAfterMs ?? opt.waitMs ?? 15_000 : Infinity;
           if (ms > 65_000 || tries >= 3) throw e;
@@ -186,6 +199,7 @@ export function createPlanner(c: ModelConfig, opt: { fetch?: FetchLike; timeoutM
 
 /** Setup check. Sends no user or page data. */
 export async function testModel(c: ModelConfig, opt: { fetch?: FetchLike; timeoutMs?: number } = {}): Promise<void> {
-  const r = await call(c, "Reply with JSON only.", 'Reply with exactly {"ok":true}', null, opt.fetch ?? ((u, i) => fetch(u, i)), new AbortController().signal, opt.timeoutMs ?? 60_000);
+  const ask = (plain: number): Promise<{ text: string }> => call(c, "Reply with JSON only.", 'Reply with exactly {"ok":true}', null, opt.fetch ?? ((u, i) => fetch(u, i)), new AbortController().signal, opt.timeoutMs ?? DEFAULT_LIMITS.modelTimeoutMs, plain);
+  const r = await ask(0).catch((e: unknown) => { if (c.provider === "gemini" && e instanceof ModelError && e.status === 400) return ask(2); throw e; });
   if (rec(parseJsonObject(r.text))["ok"] !== true) throw new ModelError("BAD_OUTPUT");
 }

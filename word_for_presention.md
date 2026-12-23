@@ -2,7 +2,7 @@
 
 Technical document for the project PS-11. It covers all three parts: the shared core (`b-agent`), the browser extension (`extensions`) and the Android app (`m-agent`). It explains what is built, how it works, what the tests show, and where the project still fails.
 
-State of this document: 23 December 2026, core 0.4.3, Android app 0.1.2.
+State of this document: 23 December 2026, core 0.4.4, Android app 0.1.3.
 
 ## Contents
 
@@ -430,7 +430,7 @@ The structure is stored as a small knowledge graph. Pages are the nodes, and the
 
 | Part | Test | Result |
 |---|---|---|
-| Core | 333 unit tests: policy, journal, injection, privacy, requests, adapters | Pass |
+| Core | 335 unit tests: policy, journal, injection, privacy, requests, adapters | Pass |
 | Core | 39 tests in a real browser engine on the test website | Pass |
 | Core with a real model | `gpt-oss-120b`: seven older tasks and the five new ones, once each | Passed. The calendar task then failed in some repeats. |
 | Core with a real model | `gpt-oss-20b`, after the fixes: the five new tasks once, then the calendar task five times | All passed |
@@ -526,8 +526,9 @@ These are real faults from the work, with their causes.
 | The model left a filled form through a link | Nothing forbade it | Refused in code (0.4.3) |
 | The task stayed on "Working" on Android | Most likely cause: Android drops the answer of a script when its page goes away, and the app waited forever | Every page call now has an end. Reading is repeated. An action is never repeated (0.1.2). |
 | The Start button was hidden behind the keyboard | The list did not move after the keyboard changed the height | The newest card stays visible (0.1.2) |
+| A Gemini task stopped after one minute on a phone | Gemini 4 thinks at a high level unless told otherwise, and the app did not ask again | Low thinking level, fixed answer format, one more try after a timeout (0.4.4) |
 
-The last two explain the unstable device test. The fix has its own unit tests. Several green device runs in a row are still needed as proof.
+The two faults of version 0.1.2 above explain the unstable device test. The fix has its own unit tests. Several green device runs in a row are still needed as proof.
 
 ## 16. Design decisions and their cost
 
