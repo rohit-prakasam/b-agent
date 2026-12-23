@@ -5,7 +5,7 @@ export type PerformResult = "done" | "stale" | "blocked" | "no_effect";
 export interface PageReader {
   snapshot(): Snapshot;
   /** Refuses if the page changed since `viewId`. Never retries. */
-  perform(viewId: string, ref: string, action: "click" | "fill", value: string | null): PerformResult;
+  perform(viewId: string, ref: string, action: "click" | "fill" | "enter", value: string | null): PerformResult;
   /** Highlights a control and reports when the user really presses it. */
   armPress(viewId: string, ref: string): boolean;
   pressState(): "waiting" | "pressed" | "none";
@@ -388,6 +388,16 @@ export function createPageReader(doc: Document = document): PageReader {
         const was = input.checked;
         el.click();
         return (input.type === "checkbox" || input.type === "radio") && input.checked === was && !was ? "no_effect" : "done";
+      }
+      if (action === "enter") {
+        // Only a search box is sent this way. Other forms need their own button.
+        if (input.form && input.form.method !== "get" && !input.form.matches("[role=search]") && input.type !== "search") return "blocked";
+        el.focus({ preventScroll: true });
+        const key = (type: string): boolean => el.dispatchEvent(new win.KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true } as KeyboardEventInit));
+        const free = key("keydown") && key("keypress");
+        key("keyup");
+        if (free && input.form) input.form.requestSubmit();
+        return "done";
       }
       if (value === null || input.type === "password" || input.type === "file") return "blocked";
       el.focus({ preventScroll: true });

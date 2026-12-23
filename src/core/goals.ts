@@ -1,3 +1,4 @@
+import { readWish } from "./shop.js";
 import { leaveValues } from "./leave.js";
 import { everydayGoal, everydayOperation, takeFreeText } from "./everyday.js";
 import { takePrivate } from "./request-privacy.js";
@@ -28,7 +29,7 @@ const OPS: readonly (readonly [Operation, RegExp])[] = [
   ["SELECT_ITEM", /\b(add|put)\b.*\b(cart|bag|basket)\b/i],
   ["REGISTER_COURSE", /\b(register|enrol+)\b.*\b[A-Z]{2,5}[- ]?\d{3,4}/i],
   ["SUBMIT_FORM", /\b(fill|submit|register|sign up|apply|complete)\b/i],
-  ["READ", /\b(show|check|read|find|list|what|which|when|how|see|tell|look|compare|search|is|are|get)\b/i],
+  ["READ", /\b(show|check|read|find|list|what|which|when|how|see|tell|look|compare|search|is|are|get|give|suggest|recommend)\b/i],
 ];
 /** "any open elective without a clash": the item is chosen on the site and shown before the final button. */
 const ANY_COURSE = /\b(?:register|enrol+)\b.*\b(?:any|an?|some|one|suitable)\s+(?:[\w-]+\s+){0,4}?(?:electives?|courses?|subjects?)\b/i;
@@ -40,7 +41,7 @@ const FILLER = /^\W*(please|kindly|can you|could you|i want to|i need to|help me
 function resourceOf(clause: string, op: Operation): string {
   const code = clause.match(CODE);
   if (code && (op === "REGISTER_COURSE" || op === "DROP_COURSE" || op === "READ")) return (code[0] as string).toUpperCase().replace(/[- ]/g, "");
-  let s = clause.replace(/^.*?\b(?:register|enrol+|drop|withdraw|pay|submit|apply|download|update|change|edit|draft|write|compose|buy|order|purchase|book|checkout|add|put|fill|complete|show|check|read|find|list|search|tell|see|get|look)\b/i, "")
+  let s = clause.replace(/^.*?\b(?:register|enrol+|drop|withdraw|pay|submit|apply|download|update|change|edit|draft|write|compose|buy|order|purchase|book|checkout|add|put|fill|complete|show|check|read|find|list|search|tell|see|get|look|give|suggest|recommend)\b/i, "")
     .replace(/\b(?:to|in|into) (?:my |the |your )?(?:cart|bag|basket)\b.*/i, "").replace(/\bwith\s+\w+\s*(?:=|:|is)\s.*/i, "").trim();
   for (let p = ""; p !== s;) { p = s; s = s.replace(FILLER, ""); }
   return s.replace(/(?:[\s,.?!]|\b(?:with|and|for|to)\b)+$/i, "").slice(0, 120);
@@ -89,6 +90,17 @@ export function parseRequest(input: string, now: Date = new Date()): ParsedReque
     Object.keys(found.values).forEach((k) => kept.add(k));
     const open = ANY_COURSE.test(clause) && !new RegExp(CODE.source, "i").test(clause) && !/\b(drop|withdraw|form)\b/i.test(clause);
     const op = open ? "REGISTER_COURSE" as const : OPS.find(([, re]) => re.test(clause))?.[0];
+    // "best discounts on mobile under 25k": the site is searched, and its own prices are compared.
+    const asked = op === undefined || op === "READ" || op === "REACH_PAYMENT" || op === "SELECT_ITEM" ? readWish(clause) : null;
+    // "Buy a Sony WH-1000XM5 under 25000" names the product. "Buy the best phone" does not.
+    const wish = asked && (op === "REACH_PAYMENT" || op === "SELECT_ITEM") && asked.order === "" && (/\d/.test(asked.terms) || asked.terms.includes(" ")) ? null : asked;
+    if (wish) {
+      if (wish.terms === "" || /^(one|ones|it|that|them|this)$/i.test(wish.terms)) { questions.push("What should be searched for? For example: “best discounts on mobile under 25000”."); continue; }
+      // Which product to buy is the user's decision.
+      if (op === "REACH_PAYMENT" || op === "SELECT_ITEM") { questions.push(`Which one exactly? First ask “show ${clause.replace(/^.*?\b(?:buy|order|purchase|book|checkout|check out|add|put)\b\s*/i, "").slice(0, 80)}”. Then ask “buy” with the exact name from the list.`); continue; }
+      goals.push({ goalId: `g${goals.length + 1}`, operation: "READ", resource: resourceOf(clause, "READ") || clause.slice(0, 120), constraints: [], dependsOn: [], params: { search: wish.terms } });
+      continue;
+    }
     if (!op) { questions.push(`What should happen with "${clause.slice(0, 80)}"?`); continue; }
     const codes = op === "REGISTER_COURSE" || op === "DROP_COURSE" ? [...new Set((clause.match(CODE) ?? []).map((c) => c.toUpperCase().replace(/[- ]/g, "")))] : [];
     const alternatives = codes.length > 1 && /\bor\b|\bif\b/i.test(clause);

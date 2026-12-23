@@ -2,7 +2,7 @@
 
 Technical document for the project PS-11. It covers all three parts: the shared core (`b-agent`), the browser extension (`extensions`) and the Android app (`m-agent`). It explains what is built, how it works, what the tests show, and where the project still fails.
 
-State of this document: 23 December 2026, core 0.5.0, Android app 0.1.6.
+State of this document: 23 December 2026, core 0.5.1, Android app 0.1.7.
 
 ## Contents
 
@@ -551,6 +551,7 @@ These are real faults from the work, with their causes.
 | A Gemini task stopped after one minute on a phone | Gemini 4 thinks at a high level unless told otherwise, and the app did not ask again | Low thinking level, fixed answer format, one more try after a timeout (0.4.4) |
 | A question about a course ended with "not found" on the course's own page | Answers came only from table rows and list items, and the model left the page | The reader collects visible facts, and code answers from the item's own page without a model (0.4.5) |
 | A link such as "Register" that leads to a confirmation page was refused | Code treated it as the final action | The user follows the link and presses the real final button (0.5.0) |
+| "Best discounts on mobile under 25k" could not be answered | The agent could not type into a search box or compare prices | It searches the site, applies the price limit and ranks the first page of results. A request to buy "the best one" asks which product (0.5.1) |
 | A menu link was ignored on a narrow screen | Its text wrapped, and the centre of both lines is empty | The largest line is tested (0.5.0) |
 | A preselected leave type or an old phone number could stay in a form | A field with any content counted as filled | What the user stated always replaces it (0.5.0) |
 | "No clash with your timetable" counted as a clash | The check looked for the word "with" | The check reads the negation first (0.5.0) |

@@ -1,4 +1,5 @@
 import { answerAbout, answerFromList, answerFromPage, obstacles, pageNamed, safe } from "./answer.js";
+import { answerOffers, readOffers, readWish, searchBox } from "./shop.js";
 import { isOpenChoice } from "./goals.js";
 import type { Planner } from "../llm/adapters.js";
 import { ModelError } from "../llm/adapters.js";
@@ -24,7 +25,7 @@ const PAGE_WAIT_MS = 10_000;
 export interface Driver {
   readonly requestInspectable: boolean;
   observe(): Promise<Snapshot>;
-  perform(viewId: string, ref: string, action: "click" | "fill", value: string | null): Promise<PerformResult>;
+  perform(viewId: string, ref: string, action: "click" | "fill" | "enter", value: string | null): Promise<PerformResult>;
   armPress(viewId: string, ref: string): Promise<boolean>;
   pressState(): Promise<ReturnType<PageReader["pressState"]>>;
   disarm(): Promise<void>;
@@ -102,7 +103,7 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.5.0", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.5.1", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 
@@ -341,6 +342,9 @@ export class Engine {
     /** Fields that already hold what the user stated, although the page had filled them in before. */
     const stated = new Set<string>();
     const visits = new Map<string, number>();
+    /** Goals whose words were typed into the site's search box, with the number of looks at the results. */
+    const searched = new Map<string, number>();
+    let opener = false;
 
     for (;;) {
       if (++turns > this.limits.steps * 8) throw new Stopped("STEP_LIMIT");
@@ -393,6 +397,38 @@ export class Engine {
         const r = await this.search(run, first, snap);
         if (typeof r === "object") { run = r; run.goals.forEach((g) => goals.set(g.goalId, g)); continue; }
         if (r === "moved") { await this.changed(run, snap, signal); continue; }
+      }
+      const words = first.params["search"] ?? "";
+      const wish = words !== "" && first.operation === "READ" ? readWish(first.resource) ?? { terms: words, max: null, order: "" as const } : null;
+      const looks = searched.get(first.goalId);
+      if (wish && looks !== undefined) {
+        const found = answerOffers(readOffers(snap, wish), wish);
+        // Results often arrive after the page itself.
+        if (found.length < 4 && looks < 12) { searched.set(first.goalId, looks + 1); await this.sleep(700, signal); continue; }
+        run = await this.outcome(run, first.goalId, found.length > 0 ? { status: "DONE", reason: "FOUND", evidence: found } : { status: "NOT_DONE", reason: "NOT_FOUND", evidence: [] });
+        continue;
+      }
+      if (words !== "" && wish && looks === undefined) {
+        const box = searchBox(snap);
+        let sameSite = box !== null;
+        if (box?.form) { try { sameSite = run.origins.includes(new URL(box.form.action, snap.url).origin); } catch { sameSite = false; } }
+        if (box && sameSite) {
+          const typed = await driver.perform(snap.viewId, box.ref, "fill", words);
+          if (typed === "stale" && ++refreshes <= this.limits.refreshesPerStep) continue;
+          if (typed === "done") {
+            await journal.log(run.runId, "fill", { target: "search", value: null });
+            await this.sleep(300, signal);
+            const now = await this.observe(run), again = searchBox(now);
+            if (again && await driver.perform(now.viewId, again.ref, "enter", null) === "done") {
+              await journal.log(run.runId, "search", {});
+              await this.changed(run, now, signal);
+            } else throw new Stopped("NO_PROGRESS");
+          } else throw new Stopped("NO_PROGRESS");
+          searched.set(first.goalId, 0); moved = true;
+          continue;
+        }
+        const icon = opener ? undefined : snap.controls.find((c) => (c.kind === "button" || c.kind === "link") && /^\W*(open )?search\W*$/i.test(c.label) && c.enabled && c.reachable && !c.form);
+        if (icon) { opener = true; await driver.perform(snap.viewId, icon.ref, "click", null); await this.sleep(700, signal); continue; }
       }
       const visit = `${first.goalId} ${pageOf(snap.url)}`;
       if (moved) { moved = false; visits.set(visit, (visits.get(visit) ?? 0) + 1); }
