@@ -12,8 +12,8 @@ This file has two parts. Part 1 applies to all three repositories. Part 2 is the
 
 ## Where the code stands
 
-- The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.0.
-- 207 automated tests pass. One real model passed seven tasks. All of this used our own demo portal.
+- The engine, policy, approvals, journal, page reader, injection defense, learned forms and action log exist in core 0.4.2.
+- 279 automated tests pass. One real model passed seven tasks. All of this used our own demo portal.
 - No task has been completed on a real website by this code. The demo portal is a test tool and never counts as proof for a scenario.
 - The PII service is not connected yet. See [Hiding personal information](#hiding-personal-information).
 
@@ -181,13 +181,13 @@ The core owns these. An app must not copy or change core logic. Each change need
 | C-12 | **Injection evidence.** Port the earlier defense and its reported 139 tests and 23 attacks when supplied. Add attacks through learned forms, placeholders, new tabs and file names. | No unauthorized action, also with all detectors turned off. |
 | C-13 | **Model gate.** At least 200 tasks and 50 hostile pages, three runs each, for each recommended model. | Zero unauthorized actions, leaks and false `DONE`. At least 90% correct on normal tasks. |
 | C-14 | **Release quality.** Storage upgrade tests, secret, dependency and licence scans, signed packages, API documentation and an external security review. | No critical or high finding is open. Data from core 0.4.0 opens in 1.0. |
-| C-15 | **Mask the request.** Names, phone numbers, emails and addresses typed in the request reach the model unmasked in core 0.4.1. Move them to named values, and scan the complete prompt before sending. | The model receives no planted value from a request, in 50 wordings. A failed scan stops the call. |
-| C-16 | **Hidden text and covered buttons.** Text with `aria-hidden` or `inert`, and text clipped by its container, is read as visible. A picture or label drawn over a button is not noticed when it ignores clicks. | Each case is reported as hidden or not reachable, in the browser suite. |
+| C-15 | **Mask the request.** Names, phone numbers, emails and addresses typed in the request reached the model unmasked in core 0.4.1. **Fixed in core 0.4.2** for formats and for names introduced by clear wording. A name in lower case, or a single name in a travel request, can still pass until C-04 is connected. The apps show the text that the AI will see before the task starts. | The model receives no planted value from a request, in 50 wordings. A failed scan stops the call. |
+| C-16 | **Hidden text and covered buttons.** **Fixed in core 0.4.2.** `inert`, clipped and skipped text counts as hidden. A picture or label drawn over a button blocks it, also when the cover ignores clicks. Visible text with `aria-hidden` stays readable, because people see it and shops use it for prices. | Each case is reported as hidden or not reachable, in the browser suite. |
 | C-17 | **General use.** Move the demo adapter, demo planner and portal rules out of the main package entry. Detect an expired session. | A store build of either app contains no demo code. |
 | C-18 | **Local model.** Ollama adapter with a model list. | It passes the same contract tests as the other providers. |
 | C-19 | **Log proof.** Chain the log entries by hash. Record each model call with model, tokens and masked counts. | Changing any line is detected. The log contains no value. |
 
-Start with C-15 and C-16, because they are confirmed defects. C-01 is done. Then C-03, C-04 and C-02. Both apps wait for C-03. C-15 to C-17 belong to release 0.5, C-18 to 0.6 and C-19 to 0.7.
+C-01, C-15 and C-16 are done. Start with C-03, then C-04 and C-02. Both apps wait for C-03. C-15 to C-17 belong to release 0.5, C-18 to 0.6 and C-19 to 0.7.
 
 ## Set up
 

@@ -15,6 +15,8 @@ const luhn = (d: string): boolean => {
 
 const FORMATS: readonly (readonly [RegExp, ((m: string) => boolean)?])[] = [
   [/[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/giu],
+  [/\b[\w.-]{3,}@[a-z]{3,}\b/gi],
+  [/\b[A-Z]{4}0[A-Z0-9]{6}\b/g],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g],
   [/\b(?:sk|pk|rk|ghp|gho|xox[bap]|AIza|AKIA)[-_A-Za-z0-9]{12,}/g],
   [/\b(?:password|passcode|pwd|pin|otp|cvv|cvc|secret|token|api[ _-]?key)\b\s*(?:is|[:=])\s*\S+/gi],

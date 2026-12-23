@@ -14,7 +14,6 @@ export interface PageReader {
   onUserInput(cb: () => void): () => void;
 }
 
-const HIDDEN_LABEL = "aria-hidden";
 const cut = (s: string | null | undefined, n: number): string => (s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 
 /** FNV-1a. Detects page changes; approval binding uses SHA-256. */
@@ -31,6 +30,8 @@ export function createPageReader(doc: Document = document): PageReader {
   const win = doc.defaultView as Window & typeof globalThis;
   const docId = Math.random().toString(36).slice(2, 10);
   let els = new Map<string, HTMLElement>();
+  /** Elements that show something but let clicks pass through, so a hit test cannot see them. */
+  let ghosts: HTMLElement[] = [];
   let armed: { el: HTMLElement; box: HTMLElement; pressed: boolean; off: () => void } | null = null;
 
   function* walk(root: ParentNode): Generator<HTMLElement> {
@@ -42,18 +43,37 @@ export function createPageReader(doc: Document = document): PageReader {
   }
 
   const rgb = (c: string): number[] => (c.match(/[\d.]+/g) ?? []).map(Number);
+  /** True if a container cuts this element away. Content that the user can scroll to does not count. */
+  function clipped(el: Element, r: DOMRect): boolean {
+    let how = win.getComputedStyle(el).position;
+    for (let p = el.parentElement ?? (el.getRootNode() as ShadowRoot).host; p && p !== doc.body && p !== doc.documentElement; p = p.parentElement ?? (p.getRootNode() as ShadowRoot).host) {
+      if (how === "fixed") return false;
+      const s = win.getComputedStyle(p);
+      // An absolute element is cut only by a container that it is positioned in.
+      if (how === "absolute" && s.position === "static" && s.transform === "none") continue;
+      if (/hidden|clip/.test(`${s.overflowX} ${s.overflowY}`)) {
+        const b = p.getBoundingClientRect();
+        if (/hidden|clip/.test(s.overflowX) && Math.min(r.right, b.right) - Math.max(r.left, b.left) < 2) return true;
+        if (/hidden|clip/.test(s.overflowY) && Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top) < 2) return true;
+      }
+      how = s.position;
+    }
+    return false;
+  }
   function visible(el: Element): boolean {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     if (r.right + win.scrollX < 0 || r.bottom + win.scrollY < 0 || r.left > win.innerWidth + 4000) return false;
     const css = win.getComputedStyle(el);
     if (css.visibility !== "visible" || css.display === "none") return false;
+    if (el.checkVisibility && !el.checkVisibility()) return false;
+    if (clipped(el, r)) return false;
     for (let p: Element | null = el; p; p = p.parentElement ?? ((p.getRootNode() as ShadowRoot).host ?? null)) if (Number(win.getComputedStyle(p).opacity) < 0.1) return false;
     return true;
   }
   /** Text a person cannot read: tiny, clipped, or the same colour as its background. */
   function unreadable(el: Element): boolean {
-    if (!visible(el)) return true;
+    if (!visible(el) || el.closest("[inert]") !== null) return true;
     const css = win.getComputedStyle(el);
     if (parseFloat(css.fontSize) < 5 || css.clip === "rect(0px, 0px, 0px, 0px)" || /inset\((50|100)%/.test(css.clipPath) || parseFloat(css.textIndent) < -500) return true;
     const fg = rgb(css.color);
@@ -66,6 +86,32 @@ export function createPageReader(doc: Document = document): PageReader {
     }
     return [0, 1, 2].every((i) => (fg[i] ?? 0) > 243);
   }
+  const words = (s: string): string => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  /** Highest stacking order between an element and the container it shares with another. */
+  function level(el: Element, other: Element): number | null {
+    let z: number | null = null;
+    for (let p: Element | null = el; p && !p.contains(other); p = p.parentElement) {
+      const s = win.getComputedStyle(p);
+      if (s.position !== "static") z = s.zIndex === "auto" ? z ?? 0 : Number(s.zIndex);
+    }
+    return z;
+  }
+  /** A picture or text drawn over a button makes the user see one thing and the click do another. */
+  function disguised(el: HTMLElement, x: number, y: number): boolean {
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) && !/^(submit|button|reset|image)$/.test((el as HTMLInputElement).type)) return false;
+    const own = words(`${labelOf(el)} ${el.getAttribute("aria-label") ?? ""}`);
+    return ghosts.some((g) => {
+      if (!g.isConnected || g.contains(el) || el.contains(g)) return false;
+      const r = g.getBoundingClientRect();
+      if (x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+      const mine = level(el, g), its = level(g, el);
+      if (its === null ? mine !== null || !(el.compareDocumentPosition(g) & 4) : mine !== null && (its < mine || (its === mine && !(el.compareDocumentPosition(g) & 4)))) return false;
+      if ((its ?? 0) < 0) return false;
+      const text = words(shownText(g, 200));
+      if (text) return !(own !== "" && (own.includes(text) || text.includes(own)));
+      return el.tagName !== "A";
+    });
+  }
   function reachable(el: HTMLElement): boolean {
     const r = el.getBoundingClientRect();
     const x = r.left + r.width / 2, y = r.top + r.height / 2;
@@ -75,11 +121,12 @@ export function createPageReader(doc: Document = document): PageReader {
     const hit = root.elementFromPoint(x, y);
     if (!hit) return false;
     if (armed && hit === armed.box) return true;
+    if (disguised(el, x, y)) return false;
     return el === hit || el.contains(hit) || (hit instanceof win.HTMLLabelElement && hit.control === el) || (hit.contains(el) && hit.closest("a,button,label") !== null);
   }
 
   /** Visible text only, so a hidden span cannot disguise a control. */
-  function shownText(el: Element, max: number): string {
+  function shownText(el: Element, max: number, loose = false): string {
     let out = "";
     const visit = (n: Node): void => {
       if (out.length > max) return;
@@ -88,6 +135,7 @@ export function createPageReader(doc: Document = document): PageReader {
         if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SELECT|TEXTAREA)$/.test(n.tagName)) return;
         const css = win.getComputedStyle(n);
         if (css.display === "none" || css.visibility === "hidden" || Number(css.opacity) < 0.1 || parseFloat(css.fontSize) < 5) return;
+        if (!loose && n !== el && css.display !== "contents" && (css.clip === "rect(0px, 0px, 0px, 0px)" || /inset\((50|100)%/.test(css.clipPath) || clipped(n, n.getBoundingClientRect()))) return;
         if (css.display !== "inline") out += " ";
         n.childNodes.forEach(visit);
         if (css.display !== "inline") out += " ";
@@ -106,7 +154,7 @@ export function createPageReader(doc: Document = document): PageReader {
     const root = el.getRootNode() as Document | ShadowRoot;
     const text = by ? by.split(/\s+/).map((id) => { const t = root.getElementById(id); return t ? shownText(t, 120) : ""; }).join(" ") : "";
     const lab = "labels" in el && i.labels?.[0] ? shownText(i.labels[0], 120) : "";
-    return cut(text || lab || el.getAttribute("aria-label") || i.placeholder || el.title || el.querySelector("img")?.alt || i.name, 120);
+    return cut(text || lab || el.getAttribute("aria-label") || i.placeholder || el.title || el.querySelector("img")?.alt || shownText(el, 120, true) || i.name, 120);
   }
 
   function kindOf(el: HTMLElement): ControlKind | null {
@@ -164,6 +212,13 @@ export function createPageReader(doc: Document = document): PageReader {
     const texts: string[] = [];
     const hiddenTexts: string[] = [];
     const unsupported = new Set<string>();
+    ghosts = [];
+    for (const el of walk(doc)) {
+      const s = win.getComputedStyle(el);
+      if (s.pointerEvents !== "none" || !visible(el)) continue;
+      const paints = (rgb(s.backgroundColor)[3] ?? 1) > 0.5 || s.backgroundImage !== "none" || /^(IMG|CANVAS|VIDEO|PICTURE)$/.test(el.tagName);
+      if (paints || Array.from(el.childNodes).some((n) => n.nodeType === 3 && (n.nodeValue ?? "").trim() !== "")) ghosts.push(el);
+    }
     let otp = false, payment = false, captcha = false, secret = false;
 
     const refRecord = (el: Element): string | null => {
@@ -233,7 +288,7 @@ export function createPageReader(doc: Document = document): PageReader {
     }
     // Attributes and comments never reach a reader's eyes, but attackers use them.
     for (const el of walk(doc)) {
-      for (const a of ["aria-label", "title", "alt", "placeholder", HIDDEN_LABEL]) {
+      for (const a of ["aria-label", "title", "alt", "placeholder"]) {
         const v = el.getAttribute(a);
         if (v && v.length > 24 && hiddenTexts.length < 300) hiddenTexts.push(cut(v, 600));
       }

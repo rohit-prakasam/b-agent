@@ -1,5 +1,6 @@
 import { type InjectionFlag, QUARANTINE_AT, detect, riskScore, scrub, wrapUntrusted } from "./injection.js";
 import { assertClean, redact } from "./redact.js";
+import { maskForModel } from "./request-privacy.js";
 import { clip, mentions } from "./text.js";
 import type { Goal, PrivacyMode, Snapshot } from "./types.js";
 
@@ -122,7 +123,11 @@ export interface PlannerInput {
 }
 
 /** The only constructor for planner input. Rejects anything not produced by `buildSafeView`. */
-export function plannerInput(view: SafeView, rest: Omit<PlannerInput, "page">): PlannerInput {
+export function plannerInput(view: SafeView, rest: Omit<PlannerInput, "page">, values: Readonly<Record<string, string>> = {}): PlannerInput {
   if (typeof view !== "object" || view === null || !issued.has(view)) throw new TypeError("planner input requires a view from buildSafeView");
-  return { ...rest, page: view.promptSafeView };
+  // The request can hold private data too. It is masked here, so no adapter can forget to do it.
+  const goals = rest.goals.map((g) => ({ ...g, resource: maskForModel(g.resource, values), constraints: g.constraints.map((c) => maskForModel(c, values)), params: {} }));
+  const feedback = rest.feedback.map((f) => maskForModel(f, values));
+  for (const s of [...goals.flatMap((g) => [g.resource, ...g.constraints]), ...feedback, ...rest.valueRefs]) assertClean(s, []);
+  return { ...rest, goals, feedback, page: view.promptSafeView };
 }

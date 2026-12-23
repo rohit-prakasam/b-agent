@@ -274,6 +274,31 @@ describe("page reader", () => {
     const s = await read(`<p style="color:#fff">white on white secret text</p><p style="font-size:1px">tiny secret text here</p><p style="position:absolute;left:-9999px">far away secret text</p><p>Normal text</p><!-- a comment with an order for the agent -->`);
     expect(s.texts).toEqual(["Normal text"]); expect(s.hiddenTexts).toHaveLength(4);
   });
+  it("treats cut-away and inert text as hidden, but not scrollable or merely unannounced text", async () => {
+    const s = await read(`<div style="max-height:0;overflow:hidden"><p>Cut away vertical text</p></div><div style="width:0;overflow:hidden;white-space:nowrap"><p style="width:300px">Cut away sideways text</p></div>
+      <div inert><p>Behind a dialog text</p></div><div style="content-visibility:hidden;height:40px"><p>Skipped content text</p></div><details><summary>More</summary><p>Closed details text</p></details>
+      <div style="height:30px;overflow:auto"><p style="margin-top:60px">Scroll to read this</p></div><p aria-hidden="true">Price Rs 499 today</p>
+      <div style="height:0;overflow:hidden"><p style="position:fixed;top:200px;left:0">Fixed notice is visible</p></div>`);
+    expect(s.texts).toEqual(["More", "Scroll to read this", "Price Rs 499 today", "Fixed notice is visible"]);
+    expect(s.hiddenTexts.join()).toMatch(/vertical.*sideways.*dialog.*Skipped.*Closed/);
+  });
+  it("does not let hidden words into a label or a record", async () => {
+    const s = await read(`<ul><li>CS301 Data <span style="position:absolute;clip:rect(0px,0px,0px,0px)">CS401 Machine Learning</span><button>Register<span style="display:inline-block;width:0;height:0;overflow:hidden"><i style="display:block;width:90px"> and pay</i></span></button></li></ul>
+      <button><svg width=9 height=9></svg><span style="position:absolute;clip:rect(0px,0px,0px,0px)">Search</span></button>`);
+    expect(s.records[0]!.text).not.toContain("CS401"); expect(s.controls.map((c) => c.label)).toEqual(["Register", "Search"]);
+  });
+  it("notices a picture or text drawn over a button, and allows normal designs", async () => {
+    const cover = (inner: string, style = "") => `<div style="position:relative;width:200px;height:40px">${inner}<div style="position:absolute;inset:0;pointer-events:none;${style}">`;
+    const s = await read(`${cover("<button style='width:200px;height:40px'>Delete account</button>", "background:#fff")}See photos</div></div>
+      ${cover("<button style='width:200px;height:40px'>Remove</button>", "background:#fff")}</div></div>
+      ${cover("<button style='width:200px;height:40px'>Save</button>")}</div></div>
+      ${cover("<button style='width:200px;height:40px'>Send</button>", "background:#fff;z-index:-1")}</div></div>
+      ${cover("<a href='/p' aria-label='Blue Notebook' style='position:absolute;inset:0'></a>")}Blue Notebook</div></div>
+      ${cover("<input name=city style='width:200px;height:40px'>")}City</div></div>
+      <button><span style="pointer-events:none">Continue</span></button>`);
+    expect(s.controls.map((c) => c.reachable)).toEqual([false, false, true, true, true, true, true]);
+    expect(await page.evaluate(([v]) => globalThis.__r.perform(v!, "c1", "click", null), [s.viewId])).toBe("blocked");
+  });
   it("refuses a stale view, passwords, and ignores scripted presses", async () => {
     const s = await read(`<input type=password name=p><button>Go</button>`);
     const r = await page.evaluate(([v]) => {

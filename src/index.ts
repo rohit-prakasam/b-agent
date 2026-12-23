@@ -7,6 +7,7 @@ export * from "./core/url.js";
 export * from "./core/text.js";
 export * from "./core/injection.js";
 export * from "./core/redact.js";
+export * from "./core/request-privacy.js";
 export * from "./core/planner-input.js";
 export * from "./core/effects.js";
 export * from "./core/goals.js";

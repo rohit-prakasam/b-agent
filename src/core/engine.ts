@@ -98,7 +98,7 @@ export function newRun(input: {
   return {
     runId: input.runId, createdAt: input.now, profile: input.profile, privacyMode: input.privacyMode, origins: input.origins, startUrl: input.startUrl,
     goals: input.goals, outcomes: {}, status: "RUNNING", steps: 0, tokens: 0, activeMs: 0, hostRef: input.hostRef ?? null,
-    versions: { core: "0.4.1", prompt: PROMPT_VERSION, planner: input.planner },
+    versions: { core: "0.4.2", prompt: PROMPT_VERSION, planner: input.planner },
   };
 }
 
@@ -179,6 +179,11 @@ export class Engine {
     }
     if (this.traced === goalId) this.traced = "";
     return next;
+  }
+
+  /** Every private value with the name that the model may use for it. */
+  private named(run: RunRecord): Record<string, string> {
+    return Object.fromEntries([...run.goals.flatMap((g) => Object.entries(g.params).map(([k, v]) => [`goal.${k}`, v] as const)), ...Object.entries(this.values).map(([k, v]) => [`profile.${k}`, v] as const)].filter(([, v]) => v));
   }
 
   private known(run: RunRecord): string[] { return [...Object.values(this.values), ...run.goals.flatMap((g) => Object.values(g.params))].filter(Boolean); }
@@ -346,7 +351,7 @@ export class Engine {
       }
       if (!local) run = await journal.updateRun(run.runId, { steps: run.steps + 1 });
       const refs = new Set(snap.controls.map((c) => c.ref));
-      const input = plannerInput(view, { goals: run.goals, doneGoals: Object.keys(run.outcomes), valueRefs, viewId: snap.viewId, controlRefs: refs, feedback });
+      const input = plannerInput(view, { goals: run.goals, doneGoals: Object.keys(run.outcomes), valueRefs, viewId: snap.viewId, controlRefs: refs, feedback }, this.named(run));
 
       let proposal: Proposal;
       try {
@@ -355,6 +360,9 @@ export class Engine {
           const reply = await planner.propose(input, signal);
           run = await journal.updateRun(run.runId, { tokens: run.tokens + reply.tokens });
           proposal = parseProposal(reply.output, refs);
+          // The model copies the masked task text. Policy compares the real one.
+          const shown = input.goals.find((g) => g.goalId === proposal.goalId), real = goals.get(proposal.goalId);
+          if (shown && real && proposal.resource === shown.resource) proposal = { ...proposal, resource: real.resource };
         }
         badOutput = 0;
       } catch (e) {

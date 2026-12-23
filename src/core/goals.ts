@@ -1,3 +1,4 @@
+import { takePrivate } from "./request-privacy.js";
 import type { Goal, Operation } from "./types.js";
 
 export interface ParsedRequest {
@@ -6,11 +7,13 @@ export interface ParsedRequest {
   readonly text: string;
   readonly secretsRemoved: number;
   readonly questions: readonly string[];
+  /** Names of personal details that were moved out of the task text. The model never sees their values. */
+  readonly kept: readonly string[];
 }
 
-const SECRET = /\b(password|passcode|pwd|pass|otp|pin|cvv)\b(\s*(?:is|[:=])\s*|\s+)(["']?)([^\s"',;]+)\3/gi;
+const SECRET = /\b(password|passcode|pwd|pass|otp|pin(?! ?code)|cvv)\b(\s*(?:is|[:=])\s*|\s+)(["']?)([^\s"',;]+)\3/gi;
 const CODE = /\b[A-Z]{2,5}[- ]?\d{3,4}[A-Z]?\b/gi;
-const CLAUSE = /\s*(?:;|\n|\.\s+|,?\s+(?:and then|then|and also|after that)\s+|,?\s+and\s+(?=(?:register|enrol|drop|withdraw|pay|submit|apply|download|check|show|read|find|add|buy|book|update|open)\b))\s*/i;
+const CLAUSE = /\s*(?:;|\n|(?<!\b(?:dr|mr|mrs|ms|st|no))\.\s+|,?\s+(?:and then|then|and also|after that)\s+|,?\s+and\s+(?=(?:register|enrol|drop|withdraw|pay|submit|apply|download|check|show|read|find|add|buy|book|update|open)\b))\s*/i;
 
 const OPS: readonly (readonly [Operation, RegExp])[] = [
   ["DROP_COURSE", /\b(drop|withdraw from|unenrol+)\b/i],
@@ -33,19 +36,22 @@ function resourceOf(clause: string, op: Operation): string {
   let s = clause.replace(/^.*?\b(?:register|enrol+|drop|withdraw|pay|submit|apply|download|update|change|edit|draft|write|compose|buy|order|purchase|book|checkout|add|put|fill|complete|show|check|read|find|list|search|tell|see|get|look)\b/i, "")
     .replace(/\b(?:to|in|into) (?:my |the |your )?(?:cart|bag|basket)\b.*/i, "").replace(/\bwith\s+\w+\s*(?:=|:|is)\s.*/i, "").trim();
   for (let p = ""; p !== s;) { p = s; s = s.replace(FILLER, ""); }
-  return s.replace(/[.?!\s]+$/, "").slice(0, 120);
+  return s.replace(/(?:[\s,.?!]|\b(?:with|and|for)\b)+$/i, "").slice(0, 120);
 }
 
 /** Values the user states in the request: "with name: Asha, phone = 123". */
-function paramsOf(clause: string): Record<string, string> {
+function paramsOf(clause: string): { params: Record<string, string>; rest: string } {
   const out: Record<string, string> = {};
-  for (const m of clause.matchAll(/\b([a-z][a-z ]{1,24}?)\s*[:=]\s*("[^"]+"|'[^']+'|[^,;]+)/gi)) {
+  let rest = clause;
+  // A colon inside a title, such as "Avengers: Doomsday", is not a value.
+  for (const m of clause.matchAll(/(?:[,;]|\bwith\b|\band\b)\s*([a-z][a-z ]{1,24}?)\s*[:=]\s*("[^"]+"|'[^']+'|[^,;]+?(?=\s*(?:[,;]|$|\band\s+[a-z][a-z ]{1,24}?\s*[:=])))/gi)) {
     const words = (m[1] as string).trim().toLowerCase().split(/\s+/).filter((w) => !/^(with|and|my|the|for|use|as)$/.test(w));
     if (words.length === 0) continue;
     const key = words.map((w, i) => (i === 0 ? w : w[0]?.toUpperCase() + w.slice(1))).join("");
     out[key] = (m[2] as string).trim().replace(/^["']|["'.]$/g, "");
+    rest = rest.replace(m[0], " ");
   }
-  return out;
+  return { params: out, rest: rest.trim() };
 }
 
 /**
@@ -57,20 +63,22 @@ export function parseRequest(input: string): ParsedRequest {
   const text = input.replace(SECRET, (_m, name: string) => { secretsRemoved++; return `${name} [removed]`; }).trim();
   const goals: Goal[] = [];
   const questions: string[] = [];
-  for (const clause of text.split(CLAUSE).map((s) => s.trim()).filter(Boolean)) {
+  const found = takePrivate(text);
+  for (const clause of found.text.split(CLAUSE).map((s) => s.trim()).filter(Boolean)) {
     if (/^(log ?in|sign ?in)\b/i.test(clause) || /^\W*(password|username|user|otp)\b/i.test(clause)) continue;
     const op = OPS.find(([, re]) => re.test(clause))?.[0];
     if (!op) { questions.push(`What should happen with "${clause.slice(0, 80)}"?`); continue; }
     const codes = op === "REGISTER_COURSE" || op === "DROP_COURSE" ? [...new Set((clause.match(CODE) ?? []).map((c) => c.toUpperCase().replace(/[- ]/g, "")))] : [];
     const alternatives = codes.length > 1 && /\bor\b|\bif\b/i.test(clause);
     if (alternatives) { questions.push(`Choose one course: ${codes.join(", ")}.`); continue; }
-    const params = paramsOf(clause);
-    for (const resource of codes.length > 0 ? codes : [resourceOf(clause, op)]) {
+    const stated = paramsOf(clause);
+    const params = { ...found.values, ...stated.params };
+    for (const resource of codes.length > 0 ? codes : [resourceOf(stated.rest, op)]) {
       if (resource === "") { questions.push(`Which item is "${clause.slice(0, 80)}" about?`); continue; }
       const prev = goals[goals.length - 1];
       goals.push({ goalId: `g${goals.length + 1}`, operation: op, resource, constraints: [], dependsOn: prev && /^(then|after)\b/i.test(clause) ? [prev.goalId] : [], params });
     }
   }
   if (goals.length === 0 && questions.length === 0) questions.push("What should the agent do on this site?");
-  return { goals, text, secretsRemoved, questions };
+  return { goals, text, secretsRemoved, questions, kept: Object.keys(found.values) };
 }
